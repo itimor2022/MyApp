@@ -36,7 +36,6 @@ android {
             storePassword = "111111"
             keyAlias = "key0"
             keyPassword = "111111"
-            enableV1Signing = true
             enableV2Signing = true
             enableV3Signing = true
         }
@@ -47,7 +46,7 @@ android {
         minSdk = 24
         targetSdk = 34
         versionCode = 1
-        versionName = "1.0.3"
+        versionName = "1.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
