@@ -30,6 +30,16 @@ android {
             keyAlias = "key0"
             keyPassword = "111111"
         }
+
+        create("release") {
+            storeFile = file("$rootDir/11.jks")
+            storePassword = "111111"
+            keyAlias = "key0"
+            keyPassword = "111111"
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
     }
 
     defaultConfig {
@@ -37,7 +47,7 @@ android {
         minSdk = 24
         targetSdk = 34
         versionCode = 1
-        versionName = "1.0.2"
+        versionName = "1.0.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -51,7 +61,8 @@ android {
         }
 
         getByName("release") {
-            signingConfig = signingConfigs.getByName("debug")
+            // 这里改成用独立的 release 签名配置
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             isDebuggable = false
