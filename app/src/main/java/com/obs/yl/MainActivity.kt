@@ -258,95 +258,12 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 LogUtil.d("MainActivity", "onPageFinished url=$url mainFrameFailed=$mainFrameFailed bootResolved=$bootResolved")
 
-                // 关键：一旦到达 onPageFinished，至少主 frame 网络层没报错，
-                // 取消本次白屏熔断器，由下面的内容判定来决定是否重新点着
-                cancelBlankTimeout()
-
                 if (mainFrameFailed) return
 
                 val finishedUrl = url.orEmpty()
                 if (finishedUrl.isBlank()) return
 
-                view?.evaluateJavascript(
-                    """
-                    (function() {
-                        try {
-                            var title = document.title || '';
-                            var bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
-                            bodyText = (bodyText || '').substring(0, 2000);
-                            var bodyLen = (bodyText || '').trim().length;
-
-                            // DOM 节点数量（剥掉 html/head/meta 后还剩多少）
-                            var allTags = document.getElementsByTagName('*');
-                            var nodeCount = allTags ? allTags.length : 0;
-
-                            var bodyChildren = (document.body && document.body.children) ? document.body.children.length : 0;
-
-                            // 视口高度
-                            var docHeight = Math.max(
-                                document.body ? document.body.scrollHeight : 0,
-                                document.documentElement ? document.documentElement.scrollHeight : 0
-                            );
-
-                            var hasContent = bodyLen > 30 || nodeCount > 5 || docHeight > 100;
-
-                            return JSON.stringify({
-                                title: title,
-                                body: bodyText,
-                                bodyLen: bodyLen,
-                                nodeCount: nodeCount,
-                                bodyChildren: bodyChildren,
-                                docHeight: docHeight,
-                                hasContent: hasContent,
-                                blankReason: hasContent ? '' : (bodyLen <= 0 ? 'empty_body' : 'too_short')
-                            });
-                        } catch (e) {
-                            return JSON.stringify({error: String(e), hasContent: false});
-                        }
-                    })();
-                    """.trimIndent()
-                ) { value ->
-                    val raw = value.orEmpty()
-                    LogUtil.d("MainActivity", "onPageFinished js result len=${raw.length}")
-
-                    val parsed = runCatching { JSONObject(raw) }.getOrNull()
-                    val hasContent = parsed?.optBoolean("hasContent", true) ?: true
-                    val blankReason = parsed?.optString("blankReason", "").orEmpty()
-
-                    val text = raw.lowercase()
-                    val hitErrorKeyword =
-                        text.contains("404 not found") ||
-                                text.contains("not found") ||
-                                text.contains("403 forbidden") ||
-                                text.contains("forbidden") ||
-                                text.contains("502 bad gateway") ||
-                                text.contains("503 service unavailable") ||
-                                text.contains("系统维护") ||
-                                text.contains("页面不存在") ||
-                                text.contains("访问被拒绝") ||
-                                text.contains("网站暂时无法访问")
-
-                    // B 节修复：仅当主 frame URL 与 currentUrl 一致时，才认为是"当前要校验的页面"
-                    // 否则可能是页面内重定向到登录页/中间页，主 frame 仍可能 200 但不属于当前目标
-                    val isOurFrame = finishedUrl == currentUrl
-
-                    if (isOurFrame && !bootResolved && (hitErrorKeyword || !hasContent)) {
-                        LogUtil.w(
-                            "MainActivity",
-                            "page considered failed: hitKeyword=$hitErrorKeyword hasContent=$hasContent reason=$blankReason url=$finishedUrl"
-                        )
-                        mainFrameFailed = true
-                        switchToNextDomainOrFallback()
-                        return@evaluateJavascript
-                    }
-
-                    if (!mainFrameFailed && !bootResolved && isOurFrame) {
-                        bootResolved = true
-                        if (currentUrl.isNotBlank()) {
-                            ConfigCache.saveLastGoodUrl(this@MainActivity, currentUrl)
-                        }
-                    }
-                }
+                view?.let { inspectPageContent(it, finishedUrl) }
             }
 
             override fun onReceivedHttpError(
@@ -355,9 +272,9 @@ class MainActivity : AppCompatActivity() {
                 errorResponse: WebResourceResponse?
             ) {
                 super.onReceivedHttpError(view, request, errorResponse)
-                cancelBlankTimeout()
 
                 if (request?.isForMainFrame == true) {
+                    cancelBlankTimeout()
                     val code = errorResponse?.statusCode ?: -1
                     LogUtil.w("MainActivity", "onReceivedHttpError code=$code url=${request.url}")
                     if (code != 200) {
@@ -377,9 +294,9 @@ class MainActivity : AppCompatActivity() {
                 error: WebResourceError?
             ) {
                 super.onReceivedError(view, request, error)
-                cancelBlankTimeout()
 
                 if (request.isForMainFrame) {
+                    cancelBlankTimeout()
                     LogUtil.w(
                         "MainActivity",
                         "onReceivedError url=${request.url} code=${error?.errorCode} desc=${error?.description}"
@@ -425,6 +342,92 @@ class MainActivity : AppCompatActivity() {
                         false
                     }
                 }
+            }
+        }
+    }
+
+    private fun inspectPageContent(view: WebView, pageUrl: String, attempt: Int = 0) {
+        if (isFinishing || isDestroyed || mainFrameFailed || bootResolved || view.url != pageUrl) return
+
+        view.evaluateJavascript(
+            """
+            (function() {
+                try {
+                    var bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
+                    bodyText = bodyText.substring(0, 2000).trim();
+                    var contentElements = document.querySelectorAll(
+                        'img,canvas,video,iframe,svg,button,input,select,textarea,[role="img"]'
+                    );
+                    var visibleContentCount = 0;
+                    for (var i = 0; i < contentElements.length; i++) {
+                        var element = contentElements[i];
+                        var style = window.getComputedStyle(element);
+                        var rect = element.getBoundingClientRect();
+                        if (style.display !== 'none' &&
+                            style.visibility !== 'hidden' &&
+                            Number(style.opacity) > 0 &&
+                            rect.width > 2 &&
+                            rect.height > 2) {
+                            visibleContentCount++;
+                        }
+                    }
+                    var hasContent = bodyText.length > 0 || visibleContentCount > 0;
+                    return {
+                        body: bodyText,
+                        visibleContentCount: visibleContentCount,
+                        hasContent: hasContent,
+                        blankReason: hasContent ? '' : 'no_visible_content'
+                    };
+                } catch (e) {
+                    return {error: String(e), hasContent: false};
+                }
+            })();
+            """.trimIndent()
+        ) { value ->
+            if (isFinishing || isDestroyed || mainFrameFailed || bootResolved || view.url != pageUrl) {
+                return@evaluateJavascript
+            }
+
+            val raw = value.orEmpty()
+            val parsed = runCatching { JSONObject(raw) }.getOrNull()
+            val hasContent = parsed?.optBoolean("hasContent", false) ?: false
+            val blankReason = parsed?.optString("blankReason", "invalid_result").orEmpty()
+            val body = parsed?.optString("body").orEmpty().lowercase()
+            val hitErrorKeyword =
+                body.contains("404 not found") ||
+                        body.contains("not found") ||
+                        body.contains("403 forbidden") ||
+                        body.contains("forbidden") ||
+                        body.contains("502 bad gateway") ||
+                        body.contains("503 service unavailable") ||
+                        body.contains("系统维护") ||
+                        body.contains("页面不存在") ||
+                        body.contains("访问被拒绝") ||
+                        body.contains("网站暂时无法访问")
+
+            if (!hasContent && !hitErrorKeyword && attempt < 12) {
+                mainHandler.postDelayed(
+                    { inspectPageContent(view, pageUrl, attempt + 1) },
+                    500L
+                )
+                return@evaluateJavascript
+            }
+
+            if (hitErrorKeyword || !hasContent) {
+                LogUtil.w(
+                    "MainActivity",
+                    "page considered failed: hitKeyword=$hitErrorKeyword hasContent=$hasContent reason=$blankReason url=$pageUrl"
+                )
+                cancelBlankTimeout()
+                mainFrameFailed = true
+                switchToNextDomainOrFallback()
+                return@evaluateJavascript
+            }
+
+            bootResolved = true
+            cancelBlankTimeout()
+            if (currentUrl.isNotBlank()) {
+                ConfigCache.saveLastGoodUrl(this@MainActivity, currentUrl)
             }
         }
     }

@@ -46,18 +46,18 @@ class RemoteConfigRepository(
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/123.0 Mobile Safari/537.36"
 
         private val DNS_TXT_DOMAINS = listOf(
-            "cfg.131311.top",
-            "cfg.133789.top",
+            "cfg.18812.shop",
         )
 
         /** 备用 DNS 域名（主 OSS + 主 DNS 全部失败时使用，硬编码本地） */
         private val FALLBACK_DNS_DOMAINS = listOf(
-            "cfg.131215.top",
+            "cfg.8211x.shop",
+            "cfg.891991.top",
         )
 
         /** 备用 OSS 明文 txt（主 OSS + 主 DNS 全部失败时使用，硬编码本地） */
         private val FALLBACK_OSS_URLS = listOf(
-            "https://d2pvzx7xdvbqsq.cloudfront.net/hot/duo.txt",
+            "https://hot.wlieiv.com/hot/hot.txt",
         )
 
         /**
@@ -68,6 +68,7 @@ class RemoteConfigRepository(
          * 要求每行以 http:// 或 https:// 开头，否则会被 parsePlainDomainsFromTxt 过滤。
          */
         private val OSS_TXT_URLS = listOf (
+            "https://d2pvzx7xdvbqsq.cloudfront.net/hot/duo.txt",
             "https://dann54zb7yar1.cloudfront.net/hot/duo.txt",
             "https://d3a7lygnh9yxfj.cloudfront.net/hot/duo.txt",
         )
