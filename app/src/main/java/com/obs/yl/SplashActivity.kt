@@ -64,7 +64,9 @@ class SplashActivity : AppCompatActivity() {
             loadData()
         }
 
-        if (!isNetworkConnected() && ConfigCache.read(this) == null) {
+        val cachedDomains = ConfigCache.read(this)?.data?.domains.orEmpty()
+            .filterNot { RemoteConfigRepository.isFallbackDomain(it.url) }
+        if (!isNetworkConnected() && cachedDomains.isEmpty()) {
             llError.visibility = View.VISIBLE
             tvStatus.text = "线路加载失败，请检查网络后重试"
             return
@@ -88,17 +90,9 @@ class SplashActivity : AppCompatActivity() {
 
             when (result) {
                 is RemoteConfigResult.Success -> {
-                    // ✅ 兜底来源：跳过选线弹窗，直接进入主界面
-                    if (result.source == "FALLBACK") {
-                        gotoMain(
-                            selectedUrl = result.launchPlan.selectedUrl,
-                            selectedIndex = result.launchPlan.selectedIndex,
-                            domainsJson = gson.toJson(result.launchPlan.domains),
-                            source = result.source
-                        )
-                    } else {
-                        showRoutePickerDialog(result)
-                    }
+                    // 每次启动都展示线路选择。即使当前全部探测超时，也保留已下发
+                    // 的线路供用户选择，避免只剩一个兜底地址后直接进入错误页。
+                    showRoutePickerDialog(result)
                 }
 
                 is RemoteConfigResult.Error -> {
@@ -145,6 +139,21 @@ class SplashActivity : AppCompatActivity() {
     private fun showRoutePickerDialog(result: RemoteConfigResult.Success) {
         val domains = result.launchPlan.domains
         if (domains.isEmpty()) {
+            val cachedDomains = ConfigCache.read(this)?.data?.domains.orEmpty()
+                .filterNot { RemoteConfigRepository.isFallbackDomain(it.url) }
+            if (cachedDomains.isNotEmpty()) {
+                showRoutePickerDialog(
+                    result.copy(
+                        source = "CACHE",
+                        launchPlan = LaunchPlan(
+                            domains = cachedDomains,
+                            selectedIndex = 0,
+                            selectedUrl = cachedDomains[0].url
+                        )
+                    )
+                )
+                return
+            }
             gotoMain(
                 selectedUrl = result.launchPlan.selectedUrl,
                 selectedIndex = result.launchPlan.selectedIndex,
@@ -154,9 +163,14 @@ class SplashActivity : AppCompatActivity() {
             return
         }
 
-        val recommended = result.launchPlan.selectedIndex
+        var recommended = result.launchPlan.selectedIndex.coerceIn(0, domains.lastIndex)
         val routeNames = Array(domains.size) { i ->
-            if (i == recommended) "线路${i + 1}  ★" else "线路${i + 1}"
+            when {
+                domains.size == 1 && RemoteConfigRepository.isFallbackDomain(domains[i].url) ->
+                    "备用线路"
+                i == recommended -> "线路${i + 1}  ★"
+                else -> "线路${i + 1}"
+            }
         }
         val latencyTexts = Array(domains.size) { "检测中..." }
         val latencyValues = LongArray(domains.size) { -2L }
@@ -194,7 +208,11 @@ class SplashActivity : AppCompatActivity() {
         }
         applyRouteListHeight(listView, domains.size)
         dialogView.findViewById<TextView>(R.id.tv_route_hint).text =
-            "已为你推荐线路${recommended.coerceIn(0, domains.lastIndex) + 1}，你也可以手动切换"
+            if (domains.size == 1 && RemoteConfigRepository.isFallbackDomain(domains[0].url)) {
+                "当前只获取到备用线路，可直接尝试进入"
+            } else {
+                "已为你推荐线路${recommended.coerceIn(0, domains.lastIndex) + 1}，你也可以手动切换"
+            }
 
         val dialog = AlertDialog.Builder(this)
             .setView(dialogView)
@@ -216,8 +234,8 @@ class SplashActivity : AppCompatActivity() {
 
         dialogView.findViewById<TextView>(R.id.tv_cancel).setOnClickListener {
             gotoMain(
-                selectedUrl = result.launchPlan.selectedUrl,
-                selectedIndex = result.launchPlan.selectedIndex,
+                selectedUrl = domains[recommended].url,
+                selectedIndex = recommended,
                 domainsJson = gson.toJson(domains),
                 source = result.source
             )
@@ -231,12 +249,35 @@ class SplashActivity : AppCompatActivity() {
             val results = domains.mapIndexed { index: Int, item: DomainItem ->
                 async<Pair<Int, Long>>(Dispatchers.IO) { index to measureLatencyMs(item.url) }
             }.awaitAll()
-            for (result in results) {
-                val index: Int = result.first
-                val ms: Long = result.second
+            val fastestResult = results.filter { it.second >= 0L }.minByOrNull { it.second }
+            val fastestIndex = fastestResult?.first
+            val fastestMs = fastestResult?.second ?: -1L
+            for ((index, ms) in results) {
                 latencyValues[index] = ms
                 latencyTexts[index] = if (ms >= 0L) "${ms}ms" else "超时"
             }
+            val recommendedIndex = fastestIndex ?: recommended
+            recommended = recommendedIndex
+            selected[0] = recommendedIndex
+            if (domains.size == 1 && RemoteConfigRepository.isFallbackDomain(domains[0].url)) {
+                routeNames[0] = "备用线路"
+            } else {
+                routeNames.indices.forEach { index ->
+                    routeNames[index] = if (index == recommendedIndex) {
+                        "线路${index + 1}  ★  ${fastestMs.coerceAtLeast(0)}ms"
+                    } else {
+                        "线路${index + 1}"
+                    }
+                }
+            }
+            dialogView.findViewById<TextView>(R.id.tv_route_hint).text =
+                if (domains.size == 1 && RemoteConfigRepository.isFallbackDomain(domains[0].url)) {
+                    "当前只获取到备用线路，可直接尝试进入"
+                } else if (fastestIndex == null) {
+                    "线路检测暂时超时，已选中首位线路，也可以手动切换"
+                } else {
+                    "已为你推荐线路${recommendedIndex + 1}，你也可以手动切换"
+                }
             adapter.notifyDataSetChanged()
         }
     }

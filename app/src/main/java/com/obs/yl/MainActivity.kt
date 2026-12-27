@@ -61,9 +61,9 @@ class MainActivity : AppCompatActivity() {
     private var currentUrl: String = ""
 
     private var bootResolved = false
-    private var switching = false
     private var mainFrameFailed = false
     private var currentLoadToken = 0L
+    private val failedDomainUrls = mutableSetOf<String>()
 
     private var probeJob: Job? = null
 
@@ -75,7 +75,6 @@ class MainActivity : AppCompatActivity() {
         if (!bootResolved && !isFinishing && !isDestroyed) {
             LogUtil.w("MainActivity", "blank-timeout fired, force show error")
             mainFrameFailed = true
-            switching = false
             probeJob?.cancel()
             showErrorState()
         }
@@ -141,12 +140,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         tvReload.setOnClickListener {
-            LogUtil.d("MainActivity", "tv_reload clicked url=$currentUrl domains=${domains.size} idx=$currentIndex switching=$switching bootResolved=$bootResolved")
+            LogUtil.d("MainActivity", "tv_reload clicked url=$currentUrl domains=${domains.size} idx=$currentIndex bootResolved=$bootResolved")
             llError.visibility = View.GONE
-            // 关键修复：重置所有锁和探测协程，否则会被 switching=true 卡住"无反应"
-            switching = false
             bootResolved = false
             mainFrameFailed = false
+            failedDomainUrls.clear()
             probeJob?.cancel()
             probeJob = null
             cancelBlankTimeout()
@@ -159,7 +157,14 @@ class MainActivity : AppCompatActivity() {
                     LogUtil.d("MainActivity", "retry fallback to lastGoodUrl=$currentUrl")
                 }
             }
-            retryBootFlow()
+
+            if (domains.size > 1) {
+                val nextIndex = (currentIndex.coerceAtLeast(0) + 1) % domains.size
+                LogUtil.d("MainActivity", "manual reload switches domain idx=$nextIndex url=${domains[nextIndex].url}")
+                loadDomainAt(nextIndex)
+            } else {
+                retryBootFlow()
+            }
         }
     }
 
@@ -278,12 +283,7 @@ class MainActivity : AppCompatActivity() {
                     val code = errorResponse?.statusCode ?: -1
                     LogUtil.w("MainActivity", "onReceivedHttpError code=$code url=${request.url}")
                     if (code != 200) {
-                        mainFrameFailed = true
-                        if (!bootResolved) {
-                            switchToNextDomainOrFallback()
-                        } else {
-                            showErrorState()
-                        }
+                        handleMainFrameFailure()
                     }
                 }
             }
@@ -301,12 +301,7 @@ class MainActivity : AppCompatActivity() {
                         "MainActivity",
                         "onReceivedError url=${request.url} code=${error?.errorCode} desc=${error?.description}"
                     )
-                    mainFrameFailed = true
-                    if (!bootResolved) {
-                        switchToNextDomainOrFallback()
-                    } else {
-                        showErrorState()
-                    }
+                    handleMainFrameFailure()
                 }
             }
 
@@ -318,13 +313,7 @@ class MainActivity : AppCompatActivity() {
                 handler?.cancel()
                 cancelBlankTimeout()
                 LogUtil.w("MainActivity", "onReceivedSslError err=$error")
-                mainFrameFailed = true
-
-                if (!bootResolved) {
-                    switchToNextDomainOrFallback()
-                } else {
-                    showErrorState()
-                }
+                handleMainFrameFailure()
             }
 
             override fun shouldOverrideUrlLoading(
@@ -419,12 +408,12 @@ class MainActivity : AppCompatActivity() {
                     "page considered failed: hitKeyword=$hitErrorKeyword hasContent=$hasContent reason=$blankReason url=$pageUrl"
                 )
                 cancelBlankTimeout()
-                mainFrameFailed = true
-                switchToNextDomainOrFallback()
+                handleMainFrameFailure()
                 return@evaluateJavascript
             }
 
             bootResolved = true
+            failedDomainUrls.remove(currentUrl)
             cancelBlankTimeout()
             if (currentUrl.isNotBlank()) {
                 ConfigCache.saveLastGoodUrl(this@MainActivity, currentUrl)
@@ -481,7 +470,6 @@ class MainActivity : AppCompatActivity() {
     private fun retryBootFlow() {
         bootResolved = false
         mainFrameFailed = false
-        switching = false
         probeJob?.cancel()
         cancelBlankTimeout()
 
@@ -510,7 +498,7 @@ class MainActivity : AppCompatActivity() {
 
         val loadToken = System.nanoTime()
         currentLoadToken = loadToken
-        switching = true
+        wb.stopLoading()
         llError.visibility = View.GONE
         armBlankTimeout()
 
@@ -524,16 +512,19 @@ class MainActivity : AppCompatActivity() {
                     currentUrl = url
                     loadUrlDirect(url)
                 } else {
+                    failedDomainUrls += url
                     switchToNextDomainOrFallback()
                 }
             } catch (t: Throwable) {
                 LogUtil.e("MainActivity", "verifyThenLoad error url=$url", t)
                 if (loadToken == currentLoadToken) {
-                    showErrorState()
+                    failedDomainUrls += url
+                    if (!bootResolved) {
+                        switchToNextDomainOrFallback()
+                    } else {
+                        showErrorState()
+                    }
                 }
-            } finally {
-                // 关键修复：保证 switching 在异常路径下也被释放，避免卡死
-                switching = false
             }
         }
     }
@@ -549,63 +540,85 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun switchToNextDomainOrFallback() {
-        if (switching) return
-        switching = true
-
         try {
-            // ✅ 兜底防护：当前 domains 列表已经是单个兜底域名（RemoteConfigRepository 已兜底过一次），
-            //     没有别的可切了，直接显示错误页，避免 fetchRuntimeFallbackPlan 返回的兜底再次触发探测循环
-            if (domains.size <= 1 && (domains.isEmpty() || isFallbackDomain(domains[0].url))) {
-                LogUtil.w("MainActivity", "already on fallback domain, stop probing")
+            if (domains.isEmpty()) {
                 showErrorState()
                 return
             }
 
-            val nextIndex = (currentIndex + 1).coerceAtLeast(0)
+            // 当前首页已经失败时，不再停留在原线路或同一个兜底地址。
+            // 按列表顺序尝试下一条，全部尝试后再用远程配置刷新一次列表。
+            if (domains.size == 1) {
+                refreshDomainsAndRetry()
+                return
+            }
 
-            if (nextIndex in domains.indices) {
+            val current = currentIndex.coerceIn(0, domains.lastIndex)
+            val orderedCandidates = (1 until domains.size).map {
+                (current + it) % domains.size
+            }
+            val nextIndex = orderedCandidates.firstOrNull { candidateIndex ->
+                domains[candidateIndex].url !in failedDomainUrls
+            }
+            if (nextIndex != null) {
                 loadDomainAt(nextIndex)
                 return
             }
 
-            probeJob?.cancel()
-            probeJob = uiScope.launch {
-                try {
-                    val excluded = domains.map { it.url }.toSet()
-                    val fallbackPlan = repository.fetchRuntimeFallbackPlan(excluded)
-                    if (fallbackPlan != null && fallbackPlan.selectedIndex in fallbackPlan.domains.indices) {
-                        // 如果 remote 又返回了兜底单域名 → 不要无脑覆盖，否则会陷入探测循环
-                        if (fallbackPlan.domains.size == 1 && isFallbackDomain(fallbackPlan.domains[0].url)) {
-                            LogUtil.w("MainActivity", "remote returned fallback only, stop probing")
-                            showErrorState()
-                            return@launch
-                        }
-                        domains.clear()
-                        domains.addAll(fallbackPlan.domains)
-                        currentIndex = fallbackPlan.selectedIndex
-                        currentUrl = fallbackPlan.selectedUrl
-                        loadDomainAt(currentIndex)
-                    } else {
-                        showErrorState()
-                    }
-                } catch (t: Throwable) {
-                    LogUtil.e("MainActivity", "fetchRuntimeFallbackPlan error", t)
-                    showErrorState()
-                } finally {
-                    // 关键修复：保证 switching 在异常路径下也被释放
-                    switching = false
-                }
-            }
+            refreshDomainsAndRetry()
         } catch (t: Throwable) {
             LogUtil.e("MainActivity", "switchToNextDomainOrFallback sync error", t)
-            switching = false
             showErrorState()
         }
     }
 
-    private fun isFallbackDomain(url: String): Boolean {
-        // 委托给 RemoteConfigRepository 的 host 比较，避免此处硬编码域名
-        return RemoteConfigRepository.isFallbackDomain(url)
+    private fun refreshDomainsAndRetry() {
+        probeJob?.cancel()
+        val loadToken = System.nanoTime()
+        currentLoadToken = loadToken
+        probeJob = uiScope.launch {
+            try {
+                val fallbackPlan = repository.fetchRuntimeFallbackPlan(emptySet())
+                if (loadToken != currentLoadToken) return@launch
+
+                if (fallbackPlan == null || fallbackPlan.domains.isEmpty()) {
+                    showErrorState()
+                    return@launch
+                }
+
+                val nextIndex = if (fallbackPlan.selectedUrl !in failedDomainUrls) {
+                    fallbackPlan.selectedIndex.coerceIn(0, fallbackPlan.domains.lastIndex)
+                } else {
+                    fallbackPlan.domains.indexOfFirst { it.url !in failedDomainUrls }
+                }
+                if (nextIndex < 0) {
+                    showErrorState()
+                    return@launch
+                }
+
+                domains.clear()
+                domains.addAll(fallbackPlan.domains)
+                currentIndex = nextIndex
+                currentUrl = domains[currentIndex].url
+                loadDomainAt(currentIndex)
+            } catch (t: Throwable) {
+                LogUtil.e("MainActivity", "fetchRuntimeFallbackPlan error", t)
+                if (loadToken == currentLoadToken) showErrorState()
+            }
+        }
+    }
+
+    private fun handleMainFrameFailure() {
+        if (mainFrameFailed) return
+        mainFrameFailed = true
+        if (currentUrl.isNotBlank()) {
+            failedDomainUrls += currentUrl
+        }
+        if (!bootResolved) {
+            switchToNextDomainOrFallback()
+        } else {
+            showErrorState()
+        }
     }
 
     private fun showErrorState() {

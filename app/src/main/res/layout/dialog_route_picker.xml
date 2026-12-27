@@ -57,7 +57,7 @@
             android:layout_weight="1"
             android:background="@drawable/bg_route_btn_ghost"
             android:gravity="center"
-            android:text="取消"
+            android:text="使用推荐"
             android:textColor="#FF555555"
             android:textSize="14sp"
             android:textStyle="bold" />

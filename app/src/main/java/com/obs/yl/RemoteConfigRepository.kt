@@ -31,7 +31,7 @@ class RemoteConfigRepository(
         .build()
 
     private val probeClient: OkHttpClient = client.newBuilder()
-        .connectTimeout(2, TimeUnit.SECONDS)
+        .connectTimeout(1, TimeUnit.SECONDS)
         .readTimeout(2, TimeUnit.SECONDS)
         .writeTimeout(2, TimeUnit.SECONDS)
         .followRedirects(true)
@@ -188,6 +188,25 @@ class RemoteConfigRepository(
                 log("fetchAvailableConfig: 备用索引成功 source=${fallbackResult.source}")
                 return@withContext fallbackResult
             }
+
+            val cachedConfig = ConfigCache.read(appContext)
+            if (cachedConfig != null && !isExpired(cachedConfig)) {
+                val cachedDomains = normalizeDomains(cachedConfig.data.domains)
+                    .filterNot { isFallbackDomain(it.url) }
+                if (cachedDomains.isNotEmpty()) {
+                    log("fetchAvailableConfig: 使用本地缓存线路 count=${cachedDomains.size}")
+                    return@withContext RemoteConfigResult.Success(
+                        config = cachedConfig,
+                        source = "CACHE",
+                        launchPlan = LaunchPlan(
+                            domains = cachedDomains,
+                            selectedIndex = 0,
+                            selectedUrl = cachedDomains[0].url
+                        )
+                    )
+                }
+            }
+
             log("fetchAvailableConfig: 备用索引也失败，使用兜底域名")
             return@withContext RemoteConfigResult.Success(
                 config = fallbackRemoteConfig(),
@@ -204,7 +223,8 @@ class RemoteConfigRepository(
             val primaryPlan = buildLaunchPlan(
                 domains = source.config.data.domains,
                 preferredUrl = "",
-                excludedUrls = triedDomainUrls
+                excludedUrls = triedDomainUrls,
+                allowUnavailableSelection = true
             )
 
             if (primaryPlan != null) {
@@ -297,7 +317,8 @@ class RemoteConfigRepository(
             val plan = buildLaunchPlan(
                 domains = allDomains,
                 preferredUrl = "",
-                excludedUrls = excludedUrls
+                excludedUrls = excludedUrls,
+                allowUnavailableSelection = true
             )
 
             // ✅ 兜底：远程备用计划仍失败 → 返回兜底域名 LaunchPlan
@@ -595,7 +616,8 @@ class RemoteConfigRepository(
     private suspend fun buildLaunchPlan(
         domains: List<DomainItem>,
         preferredUrl: String,
-        excludedUrls: Set<String> = emptySet()
+        excludedUrls: Set<String> = emptySet(),
+        allowUnavailableSelection: Boolean = false
     ): LaunchPlan? = coroutineScope {
         val ordered = prioritizeDomains(
             domains = normalizeDomains(domains),
@@ -615,14 +637,22 @@ class RemoteConfigRepository(
         val selectedIndex = ordered.indexOfFirst { probeResults[it.url] == true }
         if (selectedIndex < 0) {
             log("buildLaunchPlan: 所有域名探测失败 domains=${ordered.map { it.url }}")
-            null
-        } else {
-            LaunchPlan(
+            if (!allowUnavailableSelection) return@coroutineScope null
+
+            // 配置已经成功下发时，不能因为当前网络探测全部失败就把线路列表丢掉。
+            // 保留完整列表，让用户仍能在启动选线页手动选择并尝试。
+            return@coroutineScope LaunchPlan(
                 domains = ordered,
-                selectedIndex = selectedIndex,
-                selectedUrl = ordered[selectedIndex].url
+                selectedIndex = 0,
+                selectedUrl = ordered[0].url
             )
         }
+
+        LaunchPlan(
+            domains = ordered,
+            selectedIndex = selectedIndex,
+            selectedUrl = ordered[selectedIndex].url
+        )
     }
 
     private fun checkLandingUrl(url: String): Boolean {
@@ -743,7 +773,8 @@ class RemoteConfigRepository(
                 val plan = buildLaunchPlan(
                     domains = config.data.domains,
                     preferredUrl = "",
-                    excludedUrls = emptySet()
+                    excludedUrls = emptySet(),
+                    allowUnavailableSelection = true
                 )
                 if (plan != null) {
                     return RemoteConfigResult.Success(
@@ -775,7 +806,8 @@ class RemoteConfigRepository(
             val plan = buildLaunchPlan(
                 domains = allDomains,
                 preferredUrl = "",
-                excludedUrls = emptySet()
+                excludedUrls = emptySet(),
+                allowUnavailableSelection = true
             )
             if (plan != null) {
                 return RemoteConfigResult.Success(
