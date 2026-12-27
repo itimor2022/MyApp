@@ -57,7 +57,7 @@ class RemoteConfigRepository(
 
         /** 备用 OSS 明文 txt（主 OSS + 主 DNS 全部失败时使用，硬编码本地） */
         private val FALLBACK_OSS_URLS = listOf(
-            "https://hot.wlieiv.com/hot/hot.txt",
+            "https://d3a7lygnh9yxfj.cloudfront.net/hot/duo.txt",
         )
 
         /**
@@ -68,9 +68,9 @@ class RemoteConfigRepository(
          * 要求每行以 http:// 或 https:// 开头，否则会被 parsePlainDomainsFromTxt 过滤。
          */
         private val OSS_TXT_URLS = listOf (
+            "https://hot.wlieiv.com/hot/hot.txt",
             "https://d2pvzx7xdvbqsq.cloudfront.net/hot/duo.txt",
             "https://dann54zb7yar1.cloudfront.net/hot/duo.txt",
-            "https://d3a7lygnh9yxfj.cloudfront.net/hot/duo.txt",
         )
 
         /**
