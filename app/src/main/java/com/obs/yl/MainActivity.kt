@@ -42,6 +42,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var wb: WebView
     private lateinit var tvReload: TextView
+    private lateinit var llLoading: LinearLayout
     private lateinit var llError: LinearLayout
 
     protected var mSwipeBackHelper: SwipeBackHelper? = null
@@ -67,7 +68,7 @@ class MainActivity : AppCompatActivity() {
 
     private var probeJob: Job? = null
 
-    // 白屏熔断器：主流程加载超过该时长仍未标记为成功，强制弹错误页
+    // 白屏熔断器：主流程超时仍未标记成功时，先切线路，全部失败再显示错误页
     private val mainHandler = Handler(Looper.getMainLooper())
     private var blankTimeoutToken: Any? = null
     private val blankTimeoutMs: Long = 15_000L
@@ -76,7 +77,12 @@ class MainActivity : AppCompatActivity() {
             LogUtil.w("MainActivity", "blank-timeout fired, force show error")
             mainFrameFailed = true
             probeJob?.cancel()
-            showErrorState()
+            if (failedDomainUrls.isEmpty()) {
+                if (currentUrl.isNotBlank()) failedDomainUrls += currentUrl
+                switchToNextDomainOrFallback()
+            } else {
+                showErrorState()
+            }
         }
     }
 
@@ -112,6 +118,7 @@ class MainActivity : AppCompatActivity() {
 
         wb = findViewById(R.id.web)
         tvReload = findViewById(R.id.tv_reload)
+        llLoading = findViewById(R.id.ll_loading)
         llError = findViewById(R.id.ll_error)
 
         parseIntentData()
@@ -142,6 +149,7 @@ class MainActivity : AppCompatActivity() {
         tvReload.setOnClickListener {
             LogUtil.d("MainActivity", "tv_reload clicked url=$currentUrl domains=${domains.size} idx=$currentIndex bootResolved=$bootResolved")
             llError.visibility = View.GONE
+            llLoading.visibility = View.VISIBLE
             bootResolved = false
             mainFrameFailed = false
             failedDomainUrls.clear()
@@ -254,6 +262,7 @@ class MainActivity : AppCompatActivity() {
                 if (url == currentUrl) {
                     mainFrameFailed = false
                     llError.visibility = View.GONE
+                    llLoading.visibility = View.VISIBLE
                 }
                 // 每一次主 frame 开始加载都重新计时，避免上次残留超时提前引爆
                 armBlankTimeout()
@@ -360,10 +369,55 @@ class MainActivity : AppCompatActivity() {
                             visibleContentCount++;
                         }
                     }
-                    var hasContent = bodyText.length > 0 || visibleContentCount > 0;
+                    var loadedImageCount = 0;
+                    var loadedMediaCount = 0;
+                    for (var j = 0; j < contentElements.length; j++) {
+                        var media = contentElements[j];
+                        var tag = media.tagName ? media.tagName.toLowerCase() : '';
+                        var mediaStyle = window.getComputedStyle(media);
+                        var mediaRect = media.getBoundingClientRect();
+                        var isVisible = mediaStyle.display !== 'none' &&
+                            mediaStyle.visibility !== 'hidden' &&
+                            Number(mediaStyle.opacity) > 0 &&
+                            mediaRect.width > 2 &&
+                            mediaRect.height > 2;
+                        if (!isVisible) continue;
+                        if (tag === 'img') {
+                            if (media.complete && media.naturalWidth > 0 && media.naturalHeight > 0) {
+                                loadedImageCount++;
+                            }
+                        } else if (tag === 'video') {
+                            if (media.readyState >= 2 || media.videoWidth > 0) {
+                                loadedMediaCount++;
+                            }
+                        } else if (tag === 'canvas') {
+                            if (media.width > 2 && media.height > 2) {
+                                try {
+                                    var canvasContext = media.getContext('2d');
+                                    if (canvasContext) {
+                                        var pixels = canvasContext.getImageData(
+                                            0,
+                                            0,
+                                            Math.min(media.width, 64),
+                                            Math.min(media.height, 64)
+                                        ).data;
+                                        for (var pixel = 3; pixel < pixels.length; pixel += 4) {
+                                            if (pixels[pixel] > 0) {
+                                                loadedMediaCount++;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } catch (e) {}
+                            }
+                        }
+                    }
+                    var hasContent = bodyText.length > 0 || loadedImageCount > 0 || loadedMediaCount > 0;
                     return {
                         body: bodyText,
                         visibleContentCount: visibleContentCount,
+                        loadedImageCount: loadedImageCount,
+                        loadedMediaCount: loadedMediaCount,
                         hasContent: hasContent,
                         blankReason: hasContent ? '' : 'no_visible_content'
                     };
@@ -415,6 +469,8 @@ class MainActivity : AppCompatActivity() {
             bootResolved = true
             failedDomainUrls.remove(currentUrl)
             cancelBlankTimeout()
+            llLoading.visibility = View.GONE
+            llError.visibility = View.GONE
             if (currentUrl.isNotBlank()) {
                 ConfigCache.saveLastGoodUrl(this@MainActivity, currentUrl)
             }
@@ -499,6 +555,7 @@ class MainActivity : AppCompatActivity() {
         val loadToken = System.nanoTime()
         currentLoadToken = loadToken
         wb.stopLoading()
+        llLoading.visibility = View.VISIBLE
         llError.visibility = View.GONE
         armBlankTimeout()
 
@@ -532,6 +589,7 @@ class MainActivity : AppCompatActivity() {
     private fun loadUrlDirect(url: String) {
         currentUrl = url
         mainFrameFailed = false
+        llLoading.visibility = View.VISIBLE
         llError.visibility = View.GONE
         // 每次正式加载都重新启动白屏熔断器
         armBlankTimeout()
@@ -622,6 +680,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showErrorState() {
+        llLoading.visibility = View.GONE
         llError.visibility = View.VISIBLE
     }
 

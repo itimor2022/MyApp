@@ -8,12 +8,15 @@
 
     <ImageView
         android:id="@+id/imv_bg"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
         android:importantForAccessibility="no"
-        android:scaleType="fitXY"
+        android:scaleType="centerCrop"
         android:src="@mipmap/ic_start"
-        tools:visibility="gone" />
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
 
     <TextView
         android:id="@+id/tv"
@@ -26,10 +29,9 @@
         android:paddingVertical="5dp"
         android:textColor="@color/white"
         android:textSize="14sp"
-        tools:visibility="gone"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintTop_toTopOf="parent"
-        tools:text="跳过" />
+        tools:text="正在加载线路，请稍等" />
 
     <LinearLayout
         android:id="@+id/ll_error"
