@@ -142,17 +142,16 @@ class RemoteConfigRepository(
         onStatus: (String) -> Unit = {}
     ): RemoteConfigResult = withContext(Dispatchers.IO) {
         // ══════════════════════════════════════════════════════
-        // 全链路拉取：启动顺序优先 OSS，DNS TXT 作为兜底补充
-        //   1) 并行拉取所有 OSS TXT URL，按 OSS_TXT_URLS 列表顺序
-        //      选择第一个成功的作为主线路（"第一条不能访问就用第二条，依次往下"）；
-        //   2) 所有 OSS 全部失败时，再降级到 DNS TXT（5 个域名）；
-        //   3) 所有源都失败时 → 兜底域名。
+        // 全链路拉取：一次只采用一个配置源的完整线路列表
+        //   1) DNS TXT 优先；
+        //   2) DNS 不可用时，按顺序使用第一个可访问的 OSS；
+        //   3) 所有源都不可用时，再使用缓存、备用索引或兜底地址。
+        // 不能把 OSS 和 DNS 的域名求并集，否则两套列表不一致时会多出线路。
         // ══════════════════════════════════════════════════════
         val sources = mutableListOf<SourceConfig>()
         var ossResolved = false
 
-        // ✅ OSS 优先：并行拉取所有 OSS，按 OSS_TXT_URLS 顺序选取第一个成功的
-        //    语义：第 1 条不能访问就用第 2 条，依次往下；只有所有 OSS 都失败才走 DNS
+        // 并行拉取所有 OSS，按列表顺序记录成功结果，供 DNS 不可用时回退。
         onStatus("正在获取 OSS 线路配置")
         val ossResults: List<Pair<String, RemoteConfig?>> = coroutineScope {
             OSS_TXT_URLS.map { url ->
@@ -162,34 +161,44 @@ class RemoteConfigRepository(
                 }
             }.awaitAll()
         }
-        // 按 OSS_TXT_URLS 原始顺序遍历，取第一个成功的结果
+        // 取第一个可访问的 OSS，先保留为备用。
         for ((url, config) in ossResults) {
             if (config != null) {
                 log("add source OSS_TXT url=$url domains=${config.data.domains.size}")
                 sources += SourceConfig("OSS_TXT", config)
                 ossResolved = true
-                break   // 找到第一个可用的 OSS 后立即停止，去探测业务域名
+                break
             } else {
                 log("OSS unreachable url=$url, try next OSS")
             }
         }
 
-        // OSS 成功时也读取 DNS TXT 作为补充源。OSS 和 DNS 可能处于不同步状态，
-        // 只取第一个 OSS 会导致 DNS 新增的线路被悄悄漏掉。这里合并去重，
-        // 并保留 OSS 的原始顺序作为优先顺序。
+        // DNS 是主配置源，列表完整且不会与 OSS 镜像求并集。
+        onStatus("正在解析 DNS 线路配置")
+        if (!ossResolved) {
+            log("OSS all unreachable, use DNS TXT")
+        }
         if (ossResolved) {
-            onStatus("正在同步 DNS 线路配置")
-        } else {
-            onStatus("OSS 线路配置不可用，正在解析 DNS 线路")
-            log("OSS all unreachable, fallback to DNS TXT")
+            sources.clear()
         }
         for (domain in DNS_TXT_DOMAINS) {
             val config = runCatching { fetchConfigFromDns(domain) }.getOrNull()
             if (config != null) {
-                log("add source DNS_TXT domain=$domain domains=${config.data.domains.size}")
+                log("use primary DNS_TXT domain=$domain domains=${config.data.domains.size}")
+                sources.clear()
                 sources += SourceConfig("DNS_TXT", config)
+                break
             } else {
-                log("DNS_TXT unreachable domain=$domain")
+                log("DNS_TXT unavailable domain=$domain")
+            }
+        }
+        if (sources.isEmpty() && ossResolved) {
+            for ((url, config) in ossResults) {
+                if (config != null) {
+                    log("DNS unavailable, use OSS_TXT url=$url domains=${config.data.domains.size}")
+                    sources += SourceConfig("OSS_TXT", config)
+                    break
+                }
             }
         }
 
@@ -249,36 +258,26 @@ class RemoteConfigRepository(
             )
 
             if (primaryPlan != null) {
-                // 合并本次成功读取的所有来源；normalize/merge 会按 URL 去重。
-                // 这样旧的 OSS 只有 4 条时，DNS 的第 5 条不会被丢掉。
-                val remainingBackupDomains = sources.drop(index + 1)
-                    .flatMap { it.config.data.domains }
-
-                val mergedDomains = mergeDomains(
-                    primary = primaryPlan.domains,
-                    backup = remainingBackupDomains,
-                    preferredUrl = ""
-                )
+                val selectedDomains = normalizeDomains(primaryPlan.domains)
 
                 val finalSelectedIndex =
-                    mergedDomains.indexOfFirst {
+                    selectedDomains.indexOfFirst {
                         canonicalDomainKey(it.url) == canonicalDomainKey(primaryPlan.selectedUrl)
                     }
                 val finalSelectedUrl =
-                    mergedDomains.getOrNull(finalSelectedIndex)?.url ?: primaryPlan.selectedUrl
+                    selectedDomains.getOrNull(finalSelectedIndex)?.url ?: primaryPlan.selectedUrl
                 val cachedConfig = source.config.copy(
                     timestamp = System.currentTimeMillis() / 1000,
-                    data = source.config.data.copy(domains = mergedDomains)
+                    data = source.config.data.copy(domains = selectedDomains)
                 )
-                // 只有完整合并成功后写缓存。这样 OSS/DNS 更换域名后，新结果会
-                // 覆盖旧缓存；不会在下次弱网时重新读到半套配置。
+                // 使用本次选定的单一配置源覆盖缓存，避免下次弱网时又读回旧线路。
                 ConfigCache.save(appContext, cachedConfig, gson.toJson(cachedConfig))
 
                 return@withContext RemoteConfigResult.Success(
                     config = source.config,
                     source = source.source,
                     launchPlan = LaunchPlan(
-                        domains = mergedDomains,
+                        domains = selectedDomains,
                         selectedIndex = finalSelectedIndex.coerceAtLeast(0),
                         selectedUrl = finalSelectedUrl
                     )
@@ -286,8 +285,8 @@ class RemoteConfigRepository(
             }
 
             // ✅ OSS 拿到了但业务域名全失败 → 不再尝试 DNS，直接走兜底
-            if (source.source == "OSS_TXT" && sources.size == 1) {
-                log("OSS got config but all business domains probe failed, skip DNS, use fallback")
+            if (source.source == "OSS_TXT") {
+                log("OSS got config but all business domains probe failed, use fallback")
                 ConfigCache.clearConfig(appContext)
                 return@withContext RemoteConfigResult.Success(
                     config = fallbackRemoteConfig(),
@@ -315,8 +314,7 @@ class RemoteConfigRepository(
             val fallbackSources = mutableListOf<SourceConfig>()
             var ossResolved = false
 
-            // ✅ 与 fetchAvailableConfig 一致：并行拉取所有 OSS，按 OSS_TXT_URLS 顺序
-            //    选取第一个可用的 OSS（第 1 条不能访问就用第 2 条，依次往下）
+            // 先读取 OSS 备用列表。
             val ossResults: List<Pair<String, RemoteConfig?>> = coroutineScope {
                 OSS_TXT_URLS.map { url ->
                     async {
@@ -335,15 +333,23 @@ class RemoteConfigRepository(
                 }
             }
 
-            // OSS 全部打不开时回退 DNS
-            if (!ossResolved) {
-                for (domain in DNS_TXT_DOMAINS) {
-                    val config = runCatching { fetchConfigFromDns(domain) }.getOrNull()
-                    if (config != null) fallbackSources += SourceConfig("DNS_TXT", config)
+            // DNS 为主配置源；只有 DNS 不可用时才保留 OSS 备用。
+            var dnsResolved = false
+            for (domain in DNS_TXT_DOMAINS) {
+                val config = runCatching { fetchConfigFromDns(domain) }.getOrNull()
+                if (config != null) {
+                    fallbackSources.clear()
+                    fallbackSources += SourceConfig("DNS_TXT", config)
+                    dnsResolved = true
+                    break
                 }
             }
+            if (!dnsResolved && !ossResolved) {
+                fallbackSources.clear()
+            }
 
-            val allDomains = fallbackSources.flatMap { sc: SourceConfig -> sc.config.data.domains }
+            // 运行时刷新同样只使用一个来源，不能把 OSS 和 DNS 求并集。
+            val allDomains = fallbackSources.firstOrNull()?.config?.data?.domains.orEmpty()
 
             val plan = buildLaunchPlan(
                 domains = allDomains,
@@ -893,7 +899,7 @@ class RemoteConfigRepository(
         }
 
         if (fallbackSources.isNotEmpty()) {
-            val allDomains = fallbackSources.flatMap { rc: RemoteConfig -> rc.data.domains }
+            val allDomains = fallbackSources.first().data.domains
             val plan = buildLaunchPlan(
                 domains = allDomains,
                 preferredUrl = "",
