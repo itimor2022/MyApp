@@ -382,8 +382,23 @@ class SplashActivity : AppCompatActivity() {
     private fun isNetworkConnected(): Boolean {
         val connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE)
         if (connectivityManager is ConnectivityManager) {
+            val network = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                connectivityManager.activeNetwork
+            } else {
+                null
+            }
+            if (network != null) {
+                val capabilities = connectivityManager.getNetworkCapabilities(network)
+                return capabilities?.hasCapability(
+                    android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET
+                ) == true &&
+                    capabilities.hasCapability(
+                        android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED
+                    )
+            }
+            @Suppress("DEPRECATION")
             val networkInfo = connectivityManager.activeNetworkInfo
-            return networkInfo?.isAvailable ?: false
+            return networkInfo?.isConnected == true
         }
         return false
     }
