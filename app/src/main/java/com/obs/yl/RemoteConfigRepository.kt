@@ -171,16 +171,22 @@ class RemoteConfigRepository(
             }
         }
 
-        // 兜底：OSS 全部"链接本身打不开"时（ossResolved == false）才去请求 DNS TXT
-        if (!ossResolved) {
+        // OSS 成功时也读取 DNS TXT 作为补充源。OSS 和 DNS 可能处于不同步状态，
+        // 只取第一个 OSS 会导致 DNS 新增的线路被悄悄漏掉。这里合并去重，
+        // 并保留 OSS 的原始顺序作为优先顺序。
+        if (ossResolved) {
+            onStatus("正在同步 DNS 线路配置")
+        } else {
             onStatus("OSS 线路配置不可用，正在解析 DNS 线路")
             log("OSS all unreachable, fallback to DNS TXT")
-            for (domain in DNS_TXT_DOMAINS) {
-                val config = runCatching { fetchConfigFromDns(domain) }.getOrNull()
-                if (config != null) {
-                    log("add source DNS_TXT domain=$domain")
-                    sources += SourceConfig("DNS_TXT", config)
-                }
+        }
+        for (domain in DNS_TXT_DOMAINS) {
+            val config = runCatching { fetchConfigFromDns(domain) }.getOrNull()
+            if (config != null) {
+                log("add source DNS_TXT domain=$domain domains=${config.data.domains.size}")
+                sources += SourceConfig("DNS_TXT", config)
+            } else {
+                log("DNS_TXT unreachable domain=$domain")
             }
         }
 
@@ -195,7 +201,10 @@ class RemoteConfigRepository(
             }
 
             val cachedConfig = ConfigCache.read(appContext)
-            if (cachedConfig != null && !isExpired(cachedConfig)) {
+            if (cachedConfig != null &&
+                cachedConfig.data.domains.isNotEmpty() &&
+                !isExpired(cachedConfig)
+            ) {
                 val cachedDomains = normalizeDomains(cachedConfig.data.domains)
                     .filterNot { isFallbackDomain(it.url) }
                 if (cachedDomains.isNotEmpty()) {
@@ -234,13 +243,10 @@ class RemoteConfigRepository(
             )
 
             if (primaryPlan != null) {
-                // ✅ OSS 拉成功 → 不再合并 DNS 的业务域名，直接用 OSS 自己的
-                //    只有在 OSS 完全没拉到、降到 DNS 路径时，才把后续 DNS 的域名合并进来
-                val remainingBackupDomains = if (source.source == "OSS_TXT") {
-                    emptyList()
-                } else {
-                    sources.drop(index + 1).flatMap { it.config.data.domains }
-                }
+                // 合并本次成功读取的所有来源；normalize/merge 会按 URL 去重。
+                // 这样旧的 OSS 只有 4 条时，DNS 的第 5 条不会被丢掉。
+                val remainingBackupDomains = sources.drop(index + 1)
+                    .flatMap { it.config.data.domains }
 
                 val mergedDomains = mergeDomains(
                     primary = primaryPlan.domains,
@@ -249,7 +255,11 @@ class RemoteConfigRepository(
                 )
 
                 val finalSelectedIndex =
-                    mergedDomains.indexOfFirst { it.url == primaryPlan.selectedUrl }
+                    mergedDomains.indexOfFirst {
+                        canonicalDomainKey(it.url) == canonicalDomainKey(primaryPlan.selectedUrl)
+                    }
+                val finalSelectedUrl =
+                    mergedDomains.getOrNull(finalSelectedIndex)?.url ?: primaryPlan.selectedUrl
 
                 return@withContext RemoteConfigResult.Success(
                     config = source.config,
@@ -257,13 +267,13 @@ class RemoteConfigRepository(
                     launchPlan = LaunchPlan(
                         domains = mergedDomains,
                         selectedIndex = finalSelectedIndex.coerceAtLeast(0),
-                        selectedUrl = primaryPlan.selectedUrl
+                        selectedUrl = finalSelectedUrl
                     )
                 )
             }
 
             // ✅ OSS 拿到了但业务域名全失败 → 不再尝试 DNS，直接走兜底
-            if (source.source == "OSS_TXT") {
+            if (source.source == "OSS_TXT" && sources.size == 1) {
                 log("OSS got config but all business domains probe failed, skip DNS, use fallback")
                 return@withContext RemoteConfigResult.Success(
                     config = fallbackRemoteConfig(),
@@ -747,10 +757,13 @@ class RemoteConfigRepository(
 
     private fun normalizeDomains(domains: List<DomainItem>): List<DomainItem> {
         return domains.asSequence()
-            .map { it.copy(url = it.url.trim()) }
-            .filter { it.url.isNotBlank() }
-            .filter { it.url.startsWith("http://") || it.url.startsWith("https://") }
-            .distinctBy { it.url }
+            .mapNotNull { item ->
+                item.url.trim()
+                    .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                    ?.let { canonicalUrl(it) }
+                    ?.let { canonical -> item.copy(url = canonical) }
+            }
+            .distinctBy { canonicalDomainKey(it.url) }
             .sortedByDescending { it.weight }
             .toList()
     }
@@ -779,13 +792,30 @@ class RemoteConfigRepository(
     ): List<DomainItem> {
         val merged = (primary + backup)
             .asSequence()
-            .map { it.copy(url = it.url.trim()) }
-            .filter { it.url.isNotBlank() }
-            .filter { it.url.startsWith("http://") || it.url.startsWith("https://") }
-            .distinctBy { it.url }
+            .mapNotNull { item ->
+                item.url.trim()
+                    .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                    ?.let { canonicalUrl(it) }
+                    ?.let { canonical -> item.copy(url = canonical) }
+            }
+            .distinctBy { canonicalDomainKey(it.url) }
             .toList()
 
         return prioritizeDomains(merged, preferredUrl, emptySet())
+    }
+
+    private fun canonicalUrl(url: String): String = url.trimEnd('/')
+
+    private fun canonicalDomainKey(url: String): String {
+        return runCatching {
+            val parsed = java.net.URI(canonicalUrl(url))
+            val scheme = parsed.scheme?.lowercase().orEmpty()
+            val host = parsed.host?.lowercase().orEmpty()
+            val port = if (parsed.port == -1) "" else ":${parsed.port}"
+            val path = parsed.rawPath?.trimEnd('/').orEmpty()
+            val query = parsed.rawQuery?.let { "?$it" }.orEmpty()
+            "$scheme://$host$port$path$query"
+        }.getOrDefault(canonicalUrl(url).lowercase())
     }
 
     private fun isExpired(config: RemoteConfig): Boolean {
