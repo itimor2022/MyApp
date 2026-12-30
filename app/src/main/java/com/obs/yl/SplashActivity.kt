@@ -77,7 +77,9 @@ class SplashActivity : AppCompatActivity() {
             loadData()
         }
 
-        val cachedDomains = ConfigCache.read(this)?.data?.domains.orEmpty()
+        val cachedDomains = ConfigCache.read(this)
+            ?.takeIf { ConfigCache.isFresh(it, CACHE_MAX_AGE_SECONDS) }
+            ?.data?.domains.orEmpty()
             .filterNot { RemoteConfigRepository.isFallbackDomain(it.url) }
         if (!isNetworkConnected() && cachedDomains.isEmpty()) {
             llError.visibility = View.VISIBLE
@@ -164,7 +166,9 @@ class SplashActivity : AppCompatActivity() {
     private fun showRoutePickerDialog(result: RemoteConfigResult.Success) {
         val domains = result.launchPlan.domains
         if (domains.isEmpty()) {
-            val cachedDomains = ConfigCache.read(this)?.data?.domains.orEmpty()
+            val cachedDomains = ConfigCache.read(this)
+                ?.takeIf { ConfigCache.isFresh(it, CACHE_MAX_AGE_SECONDS) }
+                ?.data?.domains.orEmpty()
                 .filterNot { RemoteConfigRepository.isFallbackDomain(it.url) }
             if (cachedDomains.isNotEmpty()) {
                 showRoutePickerDialog(
@@ -392,5 +396,6 @@ class SplashActivity : AppCompatActivity() {
 
     private companion object {
         const val CONFIG_LOAD_TIMEOUT_MS = 35_000L
+        const val CACHE_MAX_AGE_SECONDS = 900L
     }
 }

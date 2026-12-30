@@ -28,6 +28,18 @@ object ConfigCache {
         }.getOrNull()
     }
 
+    /** 与 ConfigCache.read 使用相同存储，供调用方判断缓存是否过旧。 */
+    fun isFresh(config: RemoteConfig?, maxAgeSeconds: Long): Boolean {
+        if (config == null || config.timestamp <= 0L) return false
+        if (config.expireAt > 0 &&
+            System.currentTimeMillis() / 1000 > config.expireAt
+        ) {
+            return false
+        }
+        val ageSeconds = System.currentTimeMillis() / 1000 - config.timestamp
+        return ageSeconds in 0..maxAgeSeconds
+    }
+
     fun saveLastGoodUrl(context: Context, url: String) {
         if (url.isBlank()) return
         context.getSharedPreferences(SP_NAME, Context.MODE_PRIVATE)
@@ -40,5 +52,14 @@ object ConfigCache {
         return context.getSharedPreferences(SP_NAME, Context.MODE_PRIVATE)
             .getString(KEY_LAST_GOOD_URL, "")
             .orEmpty()
+    }
+
+    /** 在线配置已经成功读取到新列表时，清掉可能包含旧域名的本地配置。 */
+    fun clearConfig(context: Context) {
+        context.getSharedPreferences(SP_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_CONFIG_JSON)
+            .remove(KEY_CONFIG_SHA256)
+            .apply()
     }
 }

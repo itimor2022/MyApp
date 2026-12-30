@@ -45,6 +45,9 @@ class RemoteConfigRepository(
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/123.0 Mobile Safari/537.36"
 
+        /** 本地缓存只在短时间内作为所有在线配置源失败后的应急回退。 */
+        private const val CACHE_MAX_AGE_SECONDS = 900L
+
         private val DNS_TXT_DOMAINS = listOf(
             "cfg.18812.shop",
         )
@@ -194,23 +197,18 @@ class RemoteConfigRepository(
         if (sources.isEmpty()) {
             onStatus("正在尝试备用线路配置")
             log("fetchAvailableConfig: 主 OSS + 主 DNS 全部失败，尝试备用索引")
-            val fallbackResult = tryFallbackIndex()
-            if (fallbackResult != null) {
-                log("fetchAvailableConfig: 备用索引成功 source=${fallbackResult.source}")
-                return@withContext fallbackResult
-            }
 
+            // 最近一次在线配置获取成功并保存的完整线路，优先于较旧的备用索引，
+            // 避免刚更换的域名的场景下又退回旧域名。
             val cachedConfig = ConfigCache.read(appContext)
-            if (cachedConfig != null &&
-                cachedConfig.data.domains.isNotEmpty() &&
-                !isExpired(cachedConfig)
-            ) {
-                val cachedDomains = normalizeDomains(cachedConfig.data.domains)
+            if (isCacheUsable(cachedConfig)) {
+                val usableCache = cachedConfig!!
+                val cachedDomains = normalizeDomains(usableCache.data.domains)
                     .filterNot { isFallbackDomain(it.url) }
                 if (cachedDomains.isNotEmpty()) {
-                    log("fetchAvailableConfig: 使用本地缓存线路 count=${cachedDomains.size}")
+                    log("fetchAvailableConfig: 使用近期成功的缓存线路 count=${cachedDomains.size}")
                     return@withContext RemoteConfigResult.Success(
-                        config = cachedConfig,
+                        config = usableCache,
                         source = "CACHE",
                         launchPlan = LaunchPlan(
                             domains = cachedDomains,
@@ -220,6 +218,14 @@ class RemoteConfigRepository(
                     )
                 }
             }
+            ConfigCache.clearConfig(appContext)
+
+            val fallbackResult = tryFallbackIndex()
+            if (fallbackResult != null) {
+                log("fetchAvailableConfig: 备用索引成功 source=${fallbackResult.source}")
+                return@withContext fallbackResult
+            }
+            ConfigCache.clearConfig(appContext)
 
             log("fetchAvailableConfig: 备用索引也失败，使用兜底域名")
             return@withContext RemoteConfigResult.Success(
@@ -260,6 +266,13 @@ class RemoteConfigRepository(
                     }
                 val finalSelectedUrl =
                     mergedDomains.getOrNull(finalSelectedIndex)?.url ?: primaryPlan.selectedUrl
+                val cachedConfig = source.config.copy(
+                    timestamp = System.currentTimeMillis() / 1000,
+                    data = source.config.data.copy(domains = mergedDomains)
+                )
+                // 只有完整合并成功后写缓存。这样 OSS/DNS 更换域名后，新结果会
+                // 覆盖旧缓存；不会在下次弱网时重新读到半套配置。
+                ConfigCache.save(appContext, cachedConfig, gson.toJson(cachedConfig))
 
                 return@withContext RemoteConfigResult.Success(
                     config = source.config,
@@ -275,6 +288,7 @@ class RemoteConfigRepository(
             // ✅ OSS 拿到了但业务域名全失败 → 不再尝试 DNS，直接走兜底
             if (source.source == "OSS_TXT" && sources.size == 1) {
                 log("OSS got config but all business domains probe failed, skip DNS, use fallback")
+                ConfigCache.clearConfig(appContext)
                 return@withContext RemoteConfigResult.Success(
                     config = fallbackRemoteConfig(),
                     source = "FALLBACK",
@@ -287,6 +301,7 @@ class RemoteConfigRepository(
 
         // ✅ 兜底：所有 source 的域名探测都失败 → 走兜底域名
         log("fetchAvailableConfig: 所有域名探测失败，使用兜底域名")
+        ConfigCache.clearConfig(appContext)
         RemoteConfigResult.Success(
             config = fallbackRemoteConfig(),
             source = "FALLBACK",
@@ -624,7 +639,6 @@ class RemoteConfigRepository(
         // val local = ConfigCache.read(appContext)
         // if (local != null && local.version > normalized.version) return null
 
-        ConfigCache.save(appContext, normalized, plainText)
         return normalized
     }
 
@@ -822,6 +836,12 @@ class RemoteConfigRepository(
         if (config.expireAt <= 0) return false
         val nowSeconds = System.currentTimeMillis() / 1000
         return nowSeconds > config.expireAt
+    }
+
+    private fun isCacheUsable(config: RemoteConfig?): Boolean {
+        return config != null &&
+            config.data.domains.isNotEmpty() &&
+            ConfigCache.isFresh(config, CACHE_MAX_AGE_SECONDS)
     }
 
     private fun log(msg: String) {
