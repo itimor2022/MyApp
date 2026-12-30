@@ -25,6 +25,8 @@ class RemoteConfigRepository(
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(3, TimeUnit.SECONDS)
         .writeTimeout(3, TimeUnit.SECONDS)
+        // 配置列表必须每次向服务端确认最新内容，不能由 OkHttp 的响应缓存返回旧值。
+        .cache(null)
         .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(false)
@@ -430,10 +432,17 @@ class RemoteConfigRepository(
      */
     private fun fetchConfigFromOssTxt(url: String): RemoteConfig? {
         return runCatching {
+            val requestUrl = if (url.contains("?")) {
+                "$url&ts=${System.currentTimeMillis()}"
+            } else {
+                "$url?ts=${System.currentTimeMillis()}"
+            }
             val request = Request.Builder()
-                .url(url)
+                .url(requestUrl)
                 .get()
                 .header("User-Agent", USER_AGENT)
+                .header("Cache-Control", "no-cache, no-store, max-age=0")
+                .header("Pragma", "no-cache")
                 .build()
 
             fetchClient.newCall(request).execute().use { response ->
