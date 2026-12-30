@@ -135,7 +135,9 @@ class RemoteConfigRepository(
         }
     }
 
-    suspend fun fetchAvailableConfig(): RemoteConfigResult = withContext(Dispatchers.IO) {
+    suspend fun fetchAvailableConfig(
+        onStatus: (String) -> Unit = {}
+    ): RemoteConfigResult = withContext(Dispatchers.IO) {
         // ══════════════════════════════════════════════════════
         // 全链路拉取：启动顺序优先 OSS，DNS TXT 作为兜底补充
         //   1) 并行拉取所有 OSS TXT URL，按 OSS_TXT_URLS 列表顺序
@@ -148,6 +150,7 @@ class RemoteConfigRepository(
 
         // ✅ OSS 优先：并行拉取所有 OSS，按 OSS_TXT_URLS 顺序选取第一个成功的
         //    语义：第 1 条不能访问就用第 2 条，依次往下；只有所有 OSS 都失败才走 DNS
+        onStatus("正在获取 OSS 线路配置")
         val ossResults: List<Pair<String, RemoteConfig?>> = coroutineScope {
             OSS_TXT_URLS.map { url ->
                 async {
@@ -170,6 +173,7 @@ class RemoteConfigRepository(
 
         // 兜底：OSS 全部"链接本身打不开"时（ossResolved == false）才去请求 DNS TXT
         if (!ossResolved) {
+            onStatus("OSS 线路配置不可用，正在解析 DNS 线路")
             log("OSS all unreachable, fallback to DNS TXT")
             for (domain in DNS_TXT_DOMAINS) {
                 val config = runCatching { fetchConfigFromDns(domain) }.getOrNull()
@@ -182,6 +186,7 @@ class RemoteConfigRepository(
 
         // 兜底：DNS + OSS 全部解析失败 → 先尝试备用索引，再走最终兜底
         if (sources.isEmpty()) {
+            onStatus("正在尝试备用线路配置")
             log("fetchAvailableConfig: 主 OSS + 主 DNS 全部失败，尝试备用索引")
             val fallbackResult = tryFallbackIndex()
             if (fallbackResult != null) {
@@ -218,6 +223,7 @@ class RemoteConfigRepository(
         val triedDomainUrls = linkedSetOf<String>()
 
         for ((index, source) in sources.withIndex()) {
+            onStatus("已获取线路列表，正在检测线路可用性")
             log("try source=${source.source}, index=$index")
 
             val primaryPlan = buildLaunchPlan(
@@ -331,6 +337,41 @@ class RemoteConfigRepository(
 
     suspend fun probeLandingUrl(url: String): Boolean = withContext(Dispatchers.IO) {
         checkLandingUrl(url)
+    }
+
+    /**
+     * 进入页面前做一次轻量预热：校验落地页并请求首屏图标，
+     * 提前建立到目标主机的连接。图标失败不阻断正式进入。
+     * 预热只访问用户选中的线路，不会同时预热其他候选项。
+     */
+    suspend fun warmLandingUrl(
+        url: String,
+        onStatus: (String) -> Unit = {}
+    ): Boolean = withContext(Dispatchers.IO) {
+        onStatus("正在校验所选线路")
+        val landingAvailable = checkLandingUrl(url)
+        if (!landingAvailable) return@withContext false
+
+        onStatus("正在预热页面资源")
+        val warmUrl = url.trimEnd('/') + "/static/icons/icon_star.png"
+        val warmed = runCatching {
+            val request = Request.Builder()
+                .url(warmUrl)
+                .get()
+                .header("User-Agent", USER_AGENT)
+                .header("Cache-Control", "no-cache")
+                .build()
+            probeClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) {
+                    response.body?.bytes()
+                    true
+                } else {
+                    false
+                }
+            }
+        }.getOrDefault(false)
+        log("warmLandingUrl: url=$url warmed=$warmed")
+        true
     }
 
     private fun fetchConfigFromUrl(url: String): RemoteConfig? {

@@ -27,6 +27,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -94,9 +95,19 @@ class SplashActivity : AppCompatActivity() {
             tvReload.isEnabled = false
             tvStatus.text = "正在加载线路，请稍等"
 
-            val result = withContext(Dispatchers.IO) {
-                repository.fetchAvailableConfig()
-            }
+            // 配置源会依次尝试 OSS、DNS、备用索引等地址。增加一个总上限，
+            // 避免极端网络环境下个别底层请求不结束，启动页长期停在同一状态。
+            val result = withTimeoutOrNull(CONFIG_LOAD_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    repository.fetchAvailableConfig { status ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                tvStatus.text = status
+                            }
+                        }
+                    }
+                }
+            } ?: RemoteConfigResult.Error("线路解析超时，请检查网络后重试")
 
             tvReload.isEnabled = true
 
@@ -125,6 +136,8 @@ class SplashActivity : AppCompatActivity() {
     private fun measureLatencyMs(baseUrl: String): Long {
         val probeUrl = baseUrl.trimEnd('/') + "/static/icons/icon_star.png"
         return try {
+            // 先建立一个基础连接，后续正式加载可以复用同一主机连接；
+            // 请求本身很小，不会把整站资源在启动阶段全部下载一遍。
             val request = Request.Builder()
                 .url(probeUrl)
                 .get()
@@ -170,7 +183,8 @@ class SplashActivity : AppCompatActivity() {
                 selectedUrl = result.launchPlan.selectedUrl,
                 selectedIndex = result.launchPlan.selectedIndex,
                 domainsJson = gson.toJson(domains),
-                source = result.source
+                source = result.source,
+                prewarmed = false
             )
             return
         }
@@ -235,13 +249,40 @@ class SplashActivity : AppCompatActivity() {
         dialog.setCanceledOnTouchOutside(false)
 
         dialogView.findViewById<TextView>(R.id.tv_confirm).setOnClickListener {
-            gotoMain(
-                selectedUrl = domains[selected[0]].url,
-                selectedIndex = selected[0],
-                domainsJson = gson.toJson(domains),
-                source = result.source
-            )
-            dialog.dismiss()
+            val selectedUrl = domains[selected[0]].url
+            val selectedIndex = selected[0]
+            val hint = dialogView.findViewById<TextView>(R.id.tv_route_hint)
+            val confirmButton = dialogView.findViewById<TextView>(R.id.tv_confirm)
+            val recommendedButton = dialogView.findViewById<TextView>(R.id.tv_cancel)
+            hint.text = "正在预热线路 ${selectedIndex + 1}，马上为你打开页面"
+            confirmButton.isEnabled = false
+            recommendedButton.isEnabled = false
+
+            // 在选路弹窗仍然可见时完成一次轻量预热，再创建主页面。
+            // 预热失败也继续进入主页面，由主页面的线路校验负责切换。
+            uiScope.launch {
+                var warmed = false
+                try {
+                    warmed = withContext(Dispatchers.IO) {
+                        repository.warmLandingUrl(selectedUrl) { status ->
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) hint.text = status
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    warmed = false
+                }
+                if (isFinishing || isDestroyed) return@launch
+                dialog.dismiss()
+                gotoMain(
+                    selectedUrl = selectedUrl,
+                    selectedIndex = selectedIndex,
+                    domainsJson = gson.toJson(domains),
+                    source = result.source,
+                    prewarmed = warmed
+                )
+            }
         }
 
         dialogView.findViewById<TextView>(R.id.tv_cancel).setOnClickListener {
@@ -249,7 +290,8 @@ class SplashActivity : AppCompatActivity() {
                 selectedUrl = domains[recommended].url,
                 selectedIndex = recommended,
                 domainsJson = gson.toJson(domains),
-                source = result.source
+                source = result.source,
+                prewarmed = false
             )
             dialog.dismiss()
         }
@@ -313,7 +355,8 @@ class SplashActivity : AppCompatActivity() {
         selectedUrl: String,
         selectedIndex: Int,
         domainsJson: String,
-        source: String
+        source: String,
+        prewarmed: Boolean
     ) {
         if (selectedUrl.isBlank()) {
             llError.visibility = View.VISIBLE
@@ -327,6 +370,7 @@ class SplashActivity : AppCompatActivity() {
                 .putExtra("selected_index", selectedIndex)
                 .putExtra("domains_json", domainsJson)
                 .putExtra("config_source", source)
+                .putExtra("prewarmed", prewarmed)
         )
         finish()
     }
@@ -344,5 +388,9 @@ class SplashActivity : AppCompatActivity() {
         splashJob?.cancel()
         uiScope.cancel()
         super.onDestroy()
+    }
+
+    private companion object {
+        const val CONFIG_LOAD_TIMEOUT_MS = 35_000L
     }
 }

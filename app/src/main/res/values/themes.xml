@@ -7,6 +7,14 @@
 
     <style name="Theme.MyApp" parent="Base.Theme.MyApp" />
 
+    <!--主页面首帧窗口背景，避免 WebView 布局完成前闪白-->
+    <style name="AppTheme.Main" parent="Theme.MyApp">
+        <item name="android:windowBackground">#FFF7F5F5</item>
+        <item name="android:statusBarColor">#FFF7F5F5</item>
+        <item name="android:navigationBarColor">#FFF7F5F5</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
     <!--无标题栏主题-->
     <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.Light.NoActionBar">
         <!-- Customize your theme here. -->

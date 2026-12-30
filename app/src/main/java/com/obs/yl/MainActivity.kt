@@ -3,6 +3,7 @@ package com.obs.yl
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Bundle
@@ -35,6 +36,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import org.json.JSONTokener
 
 class MainActivity : AppCompatActivity() {
 
@@ -42,6 +44,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var wb: WebView
     private lateinit var tvReload: TextView
+    private lateinit var tvErrorMessage: TextView
+    private lateinit var tvLoadingStatus: TextView
     private lateinit var llLoading: LinearLayout
     private lateinit var llError: LinearLayout
 
@@ -60,6 +64,7 @@ class MainActivity : AppCompatActivity() {
     private var domains: MutableList<DomainItem> = mutableListOf()
     private var currentIndex: Int = -1
     private var currentUrl: String = ""
+    private var prewarmed: Boolean = false
 
     private var bootResolved = false
     private var mainFrameFailed = false
@@ -68,32 +73,104 @@ class MainActivity : AppCompatActivity() {
 
     private var probeJob: Job? = null
 
-    // 白屏熔断器：主流程超时仍未标记成功时，先切线路，全部失败再显示错误页
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var blankTimeoutToken: Any? = null
-    private val blankTimeoutMs: Long = 15_000L
-    private val blankProbeRunnable = Runnable {
-        if (!bootResolved && !isFinishing && !isDestroyed) {
-            LogUtil.w("MainActivity", "blank-timeout fired, force show error")
-            mainFrameFailed = true
-            probeJob?.cancel()
-            if (failedDomainUrls.isEmpty()) {
-                if (currentUrl.isNotBlank()) failedDomainUrls += currentUrl
-                switchToNextDomainOrFallback()
-            } else {
-                showErrorState()
+    private var pageTimeoutToken: Any? = null
+    private var pageLoadGeneration: Long = 0L
+    private var activePageUrl: String = ""
+    private var pageContentReady: Boolean = false
+    private var healthCheckPending: Boolean = false
+    private var consecutiveBlankPageChecks: Int = 0
+
+    private companion object {
+        const val PAGE_LOAD_TIMEOUT_MS = 15_000L
+        const val PAGE_INSPECT_INTERVAL_MS = 500L
+        const val PAGE_INSPECT_MAX_ATTEMPTS = 20
+        const val PAGE_HEALTH_CHECK_INTERVAL_MS = 3_000L
+        const val PAGE_BLANK_CONFIRM_DELAY_MS = 1_000L
+        const val MAX_CONSECUTIVE_BLANK_CHECKS = 3
+        const val TIMEOUT_FINAL_CHECK_GRACE_MS = 1_500L
+    }
+
+    /**
+     * 每个顶层页面加载都创建独立的加载周期。页面内跳转、重定向或重试都会让
+     * 旧周期的异步回调失效，避免旧页面的检查结果影响新页面。
+     */
+    private fun beginPageLoad(url: String, showLoading: Boolean) {
+        pageLoadGeneration += 1L
+        activePageUrl = url
+        pageContentReady = false
+        healthCheckPending = false
+        consecutiveBlankPageChecks = 0
+        mainFrameFailed = false
+        llError.visibility = View.GONE
+        llLoading.visibility = if (showLoading) View.VISIBLE else View.GONE
+        armPageTimeout(pageLoadGeneration)
+    }
+
+    private fun armPageTimeout(generation: Long) {
+        cancelPageTimeout()
+        val token = Any()
+        pageTimeoutToken = token
+        mainHandler.postDelayed({
+            if (token !== pageTimeoutToken ||
+                generation != pageLoadGeneration ||
+                pageContentReady ||
+                mainFrameFailed ||
+                isFinishing ||
+                isDestroyed
+            ) {
+                return@postDelayed
             }
-        }
+
+            LogUtil.w(
+                "MainActivity",
+                "page-timeout fired generation=$generation url=$activePageUrl"
+            )
+            // 超时后不要只依赖 onPageFinished。有些页面已经开始渲染，但因为
+            // 某个资源一直不结束，onPageFinished 可能到不了。
+            inspectPageContent(
+                view = wb,
+                pageUrl = wb.url ?: activePageUrl,
+                generation = generation,
+                attempt = PAGE_INSPECT_MAX_ATTEMPTS,
+                finalCheck = true
+            )
+
+            // evaluateJavascript 本身异常或渲染进程已卡死时的最后保护。
+            val failToken = Any()
+            pageTimeoutToken = failToken
+            mainHandler.postDelayed({
+                if (failToken === pageTimeoutToken &&
+                    generation == pageLoadGeneration &&
+                    !pageContentReady &&
+                    !mainFrameFailed
+                ) {
+                    handleMainFrameFailure("页面加载超时，未显示有效内容")
+                }
+            }, TIMEOUT_FINAL_CHECK_GRACE_MS)
+        }, PAGE_LOAD_TIMEOUT_MS)
     }
 
-    private fun armBlankTimeout() {
-        cancelBlankTimeout()
-        blankTimeoutToken = Any().also { mainHandler.postDelayed(blankProbeRunnable, blankTimeoutMs) }
+    private fun cancelPageTimeout() {
+        pageTimeoutToken = null
     }
 
-    private fun cancelBlankTimeout() {
-        blankTimeoutToken?.let { mainHandler.removeCallbacks(blankProbeRunnable) }
-        blankTimeoutToken = null
+    private fun schedulePageHealthCheck(generation: Long, delayMs: Long) {
+        if (healthCheckPending || generation != pageLoadGeneration) return
+        healthCheckPending = true
+        mainHandler.postDelayed({
+            if (generation != pageLoadGeneration) return@postDelayed
+            healthCheckPending = false
+            if (mainFrameFailed || isFinishing || isDestroyed) return@postDelayed
+            val pageUrl = wb.url.orEmpty()
+            if (pageUrl.isBlank() || pageUrl.startsWith("about:")) return@postDelayed
+            inspectPageContent(
+                view = wb,
+                pageUrl = pageUrl,
+                generation = generation,
+                fromHealthCheck = true
+            )
+        }, delayMs)
     }
 
     // 文件选择结果处理
@@ -113,11 +190,16 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContentView(R.layout.activity_main)
+        // 页面加载期间 WebView 上方有固定的浅色加载层，同步窗口首帧底色，
+        // 避免旧系统在布局完成前出现一帧纯白。
+        window.decorView.setBackgroundColor(Color.rgb(247, 245, 245))
 
         mSwipeBackHelper = SwipeBackHelper(this)
 
         wb = findViewById(R.id.web)
         tvReload = findViewById(R.id.tv_reload)
+        tvErrorMessage = findViewById(R.id.tv_error_message)
+        tvLoadingStatus = findViewById(R.id.tv_loading_status)
         llLoading = findViewById(R.id.ll_loading)
         llError = findViewById(R.id.ll_error)
 
@@ -148,14 +230,10 @@ class MainActivity : AppCompatActivity() {
 
         tvReload.setOnClickListener {
             LogUtil.d("MainActivity", "tv_reload clicked url=$currentUrl domains=${domains.size} idx=$currentIndex bootResolved=$bootResolved")
-            llError.visibility = View.GONE
-            llLoading.visibility = View.VISIBLE
-            bootResolved = false
-            mainFrameFailed = false
+            cancelPageTimeout()
             failedDomainUrls.clear()
             probeJob?.cancel()
             probeJob = null
-            cancelBlankTimeout()
             // 数据全空时回退到上次成功的 url（不再陷入 else showErrorState 死循环）
             if (currentUrl.isBlank() && domains.isEmpty()) {
                 val cached = runCatching { ConfigCache.readLastGoodUrl(this) }.getOrDefault("")
@@ -179,6 +257,7 @@ class MainActivity : AppCompatActivity() {
     private fun parseIntentData() {
         currentUrl = intent.getStringExtra("url").orEmpty().trim()
         currentIndex = intent.getIntExtra("selected_index", -1)
+        prewarmed = intent.getBooleanExtra("prewarmed", false)
 
         val domainsJson = intent.getStringExtra("domains_json").orEmpty()
         if (domainsJson.isNotBlank()) {
@@ -224,6 +303,13 @@ class MainActivity : AppCompatActivity() {
         wb.isFocusableInTouchMode = true
         wb.webChromeClient = object : WebChromeClient() {
 
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                super.onProgressChanged(view, newProgress)
+                if (!pageContentReady && llLoading.visibility == View.VISIBLE && newProgress in 1..99) {
+                    tvLoadingStatus.text = "正在加载页面资源 $newProgress%"
+                }
+            }
+
             // Android 3.0+
             fun openFileChooser(uploadMsg: ValueCallback<Uri>) {
                 uploadMessage = uploadMsg
@@ -259,25 +345,37 @@ class MainActivity : AppCompatActivity() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 LogUtil.d("MainActivity", "onPageStarted url=$url currentUrl=$currentUrl")
-                if (url == currentUrl) {
-                    mainFrameFailed = false
-                    llError.visibility = View.GONE
-                    llLoading.visibility = View.VISIBLE
+                val pageUrl = url.orEmpty()
+                if (pageUrl.isBlank() || pageUrl.startsWith("about:")) return
+                // 首次加载由 WebView 上方的加载层接管。站内换页不铺整屏遮罩，
+                // 仍然会重新计时并在页面完成后检查是否真的有可见内容。
+                beginPageLoad(
+                    url = pageUrl,
+                    showLoading = !bootResolved || llLoading.visibility == View.VISIBLE
+                )
+                if (llLoading.visibility == View.VISIBLE) {
+                    tvLoadingStatus.text = "正在加载页面资源"
                 }
-                // 每一次主 frame 开始加载都重新计时，避免上次残留超时提前引爆
-                armBlankTimeout()
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                LogUtil.d("MainActivity", "onPageFinished url=$url mainFrameFailed=$mainFrameFailed bootResolved=$bootResolved")
-
-                if (mainFrameFailed) return
-
                 val finishedUrl = url.orEmpty()
-                if (finishedUrl.isBlank()) return
+                val generation = pageLoadGeneration
+                LogUtil.d(
+                    "MainActivity",
+                    "onPageFinished url=$finishedUrl generation=$generation " +
+                        "mainFrameFailed=$mainFrameFailed pageContentReady=$pageContentReady"
+                )
 
-                view?.let { inspectPageContent(it, finishedUrl) }
+                if (finishedUrl.isBlank() || finishedUrl.startsWith("about:")) return
+                view?.let {
+                    inspectPageContent(
+                        view = it,
+                        pageUrl = finishedUrl,
+                        generation = generation
+                    )
+                }
             }
 
             override fun onReceivedHttpError(
@@ -288,11 +386,10 @@ class MainActivity : AppCompatActivity() {
                 super.onReceivedHttpError(view, request, errorResponse)
 
                 if (request?.isForMainFrame == true) {
-                    cancelBlankTimeout()
                     val code = errorResponse?.statusCode ?: -1
                     LogUtil.w("MainActivity", "onReceivedHttpError code=$code url=${request.url}")
                     if (code != 200) {
-                        handleMainFrameFailure()
+                        handleMainFrameFailure("页面请求失败（HTTP $code）")
                     }
                 }
             }
@@ -305,12 +402,16 @@ class MainActivity : AppCompatActivity() {
                 super.onReceivedError(view, request, error)
 
                 if (request.isForMainFrame) {
-                    cancelBlankTimeout()
                     LogUtil.w(
                         "MainActivity",
                         "onReceivedError url=${request.url} code=${error?.errorCode} desc=${error?.description}"
                     )
-                    handleMainFrameFailure()
+                    handleMainFrameFailure(
+                        error?.description
+                            ?.takeIf { it.isNotBlank() }
+                            ?.let { "页面加载失败：$it" }
+                            ?: "页面加载失败，请点击重新加载"
+                    )
                 }
             }
 
@@ -320,9 +421,8 @@ class MainActivity : AppCompatActivity() {
                 error: SslError?
             ) {
                 handler?.cancel()
-                cancelBlankTimeout()
                 LogUtil.w("MainActivity", "onReceivedSslError err=$error")
-                handleMainFrameFailure()
+                handleMainFrameFailure("页面证书校验失败，请切换线路后重试")
             }
 
             override fun shouldOverrideUrlLoading(
@@ -345,7 +445,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun inspectPageContent(view: WebView, pageUrl: String, attempt: Int = 0) {
-        if (isFinishing || isDestroyed || mainFrameFailed || bootResolved || view.url != pageUrl) return
+        // 保留这个入口签名，旧调用点不需要感知 generation 的内部实现。
+        inspectPageContent(
+            view = view,
+            pageUrl = pageUrl,
+            generation = pageLoadGeneration,
+            attempt = attempt
+        )
+    }
+
+    private fun inspectPageContent(
+        view: WebView,
+        pageUrl: String,
+        generation: Long,
+        attempt: Int = 0,
+        finalCheck: Boolean = false,
+        fromHealthCheck: Boolean = false
+    ) {
+        if (isFinishing ||
+            isDestroyed ||
+            generation != pageLoadGeneration ||
+            mainFrameFailed ||
+            view !== wb ||
+            pageUrl.startsWith("about:")
+        ) {
+            return
+        }
 
         view.evaluateJavascript(
             """
@@ -354,7 +479,8 @@ class MainActivity : AppCompatActivity() {
                     var bodyText = (document.body && document.body.innerText) ? document.body.innerText : '';
                     bodyText = bodyText.substring(0, 2000).trim();
                     var contentElements = document.querySelectorAll(
-                        'img,canvas,video,iframe,svg,button,input,select,textarea,[role="img"]'
+                        'img,canvas,video,iframe,svg,button,input,select,textarea,a,' +
+                        '[role="img"],[role="button"],[class*="loading"],[class*="empty"]'
                     );
                     var visibleContentCount = 0;
                     for (var i = 0; i < contentElements.length; i++) {
@@ -412,7 +538,15 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
-                    var hasContent = bodyText.length > 0 || loadedImageCount > 0 || loadedMediaCount > 0;
+                    var rootStyle = document.body ? window.getComputedStyle(document.body) : null;
+                    var rootRect = document.body ? document.body.getBoundingClientRect() : null;
+                    var hasLayout = !!document.body && !!rootRect &&
+                        rootRect.width > 2 && rootRect.height > 2 &&
+                        (!rootStyle || (rootStyle.display !== 'none' && rootStyle.visibility !== 'hidden'));
+                    var hasContent = hasLayout &&
+                        (bodyText.length > 0 ||
+                         loadedImageCount > 0 ||
+                         loadedMediaCount > 0);
                     return {
                         body: bodyText,
                         visibleContentCount: visibleContentCount,
@@ -427,12 +561,25 @@ class MainActivity : AppCompatActivity() {
             })();
             """.trimIndent()
         ) { value ->
-            if (isFinishing || isDestroyed || mainFrameFailed || bootResolved || view.url != pageUrl) {
+            if (isFinishing ||
+                isDestroyed ||
+                generation != pageLoadGeneration ||
+                mainFrameFailed ||
+                view !== wb
+            ) {
                 return@evaluateJavascript
             }
 
             val raw = value.orEmpty()
             val parsed = runCatching { JSONObject(raw) }.getOrNull()
+                ?: runCatching {
+                    val decoded = JSONTokener(raw).nextValue()
+                    if (decoded is JSONObject) {
+                        decoded
+                    } else {
+                        JSONTokener(decoded.toString()).nextValue() as? JSONObject
+                    }
+                }.getOrNull()
             val hasContent = parsed?.optBoolean("hasContent", false) ?: false
             val blankReason = parsed?.optString("blankReason", "invalid_result").orEmpty()
             val body = parsed?.optString("body").orEmpty().lowercase()
@@ -448,32 +595,67 @@ class MainActivity : AppCompatActivity() {
                         body.contains("访问被拒绝") ||
                         body.contains("网站暂时无法访问")
 
-            if (!hasContent && !hitErrorKeyword && attempt < 12) {
+            if (!hasContent &&
+                !hitErrorKeyword &&
+                !finalCheck &&
+                !fromHealthCheck &&
+                attempt < PAGE_INSPECT_MAX_ATTEMPTS
+            ) {
                 mainHandler.postDelayed(
-                    { inspectPageContent(view, pageUrl, attempt + 1) },
-                    500L
+                    {
+                        inspectPageContent(
+                            view = view,
+                            pageUrl = pageUrl,
+                            generation = generation,
+                            attempt = attempt + 1
+                        )
+                    },
+                    PAGE_INSPECT_INTERVAL_MS
                 )
                 return@evaluateJavascript
             }
 
             if (hitErrorKeyword || !hasContent) {
+                if (fromHealthCheck && !hitErrorKeyword) {
+                    consecutiveBlankPageChecks += 1
+                    if (consecutiveBlankPageChecks < MAX_CONSECUTIVE_BLANK_CHECKS) {
+                        schedulePageHealthCheck(
+                            generation = generation,
+                            delayMs = PAGE_BLANK_CONFIRM_DELAY_MS
+                        )
+                        return@evaluateJavascript
+                    }
+                }
                 LogUtil.w(
                     "MainActivity",
-                    "page considered failed: hitKeyword=$hitErrorKeyword hasContent=$hasContent reason=$blankReason url=$pageUrl"
+                    "page considered failed: hitKeyword=$hitErrorKeyword hasContent=$hasContent " +
+                        "reason=$blankReason url=$pageUrl finalCheck=$finalCheck " +
+                        "fromHealthCheck=$fromHealthCheck"
                 )
-                cancelBlankTimeout()
-                handleMainFrameFailure()
+                handleMainFrameFailure(
+                    if (hitErrorKeyword) {
+                        "页面返回了错误内容，请切换线路后重试"
+                    } else {
+                        "页面长时间没有显示有效内容，请点击重新加载"
+                    }
+                )
                 return@evaluateJavascript
             }
 
             bootResolved = true
+            pageContentReady = true
+            consecutiveBlankPageChecks = 0
             failedDomainUrls.remove(currentUrl)
-            cancelBlankTimeout()
+            cancelPageTimeout()
             llLoading.visibility = View.GONE
             llError.visibility = View.GONE
             if (currentUrl.isNotBlank()) {
                 ConfigCache.saveLastGoodUrl(this@MainActivity, currentUrl)
             }
+            schedulePageHealthCheck(
+                generation = generation,
+                delayMs = PAGE_HEALTH_CHECK_INTERVAL_MS
+            )
         }
     }
 
@@ -527,7 +709,7 @@ class MainActivity : AppCompatActivity() {
         bootResolved = false
         mainFrameFailed = false
         probeJob?.cancel()
-        cancelBlankTimeout()
+        cancelPageTimeout()
 
         if (domains.isNotEmpty()) {
             loadDomainAt(currentIndex.coerceAtLeast(0))
@@ -557,11 +739,26 @@ class MainActivity : AppCompatActivity() {
         wb.stopLoading()
         llLoading.visibility = View.VISIBLE
         llError.visibility = View.GONE
-        armBlankTimeout()
+        setLoadingStatus("正在校验所选线路")
+
+        if (prewarmed) {
+            // 启动页已经完成校验和预连接，直接进入 WebView，避免重复等待。
+            prewarmed = false
+            currentIndex = index
+            currentUrl = url
+            loadUrlDirect(url)
+            return
+        }
 
         probeJob = uiScope.launch {
             try {
-                val ok = repository.probeLandingUrl(url)
+                val ok = repository.warmLandingUrl(url) { status ->
+                    runOnUiThread {
+                        if (loadToken == currentLoadToken && !isFinishing && !isDestroyed) {
+                            setLoadingStatus(status)
+                        }
+                    }
+                }
                 if (loadToken != currentLoadToken) return@launch
 
                 if (ok) {
@@ -589,11 +786,12 @@ class MainActivity : AppCompatActivity() {
     private fun loadUrlDirect(url: String) {
         currentUrl = url
         mainFrameFailed = false
-        llLoading.visibility = View.VISIBLE
         llError.visibility = View.GONE
-        // 每次正式加载都重新启动白屏熔断器
-        armBlankTimeout()
+        setLoadingStatus("正在连接线路并加载页面")
         wb.stopLoading()
+        // 不依赖 onPageStarted 才能启动保护。部分 WebView 渲染进程异常时
+        // loadUrl 可能不再回调，这里先建立本页面的超时周期。
+        beginPageLoad(url, showLoading = true)
         wb.loadUrl(url)
     }
 
@@ -666,22 +864,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun handleMainFrameFailure() {
+    private fun handleMainFrameFailure(reason: String) {
         if (mainFrameFailed) return
         mainFrameFailed = true
+        cancelPageTimeout()
+        val wasBootResolved = bootResolved
+        bootResolved = false
         if (currentUrl.isNotBlank()) {
             failedDomainUrls += currentUrl
         }
-        if (!bootResolved) {
+        if (!wasBootResolved) {
             switchToNextDomainOrFallback()
         } else {
-            showErrorState()
+            showErrorState(reason)
         }
     }
 
-    private fun showErrorState() {
+    private fun showErrorState(message: String = "加载失败，请检查网络链接") {
+        cancelPageTimeout()
         llLoading.visibility = View.GONE
         llError.visibility = View.VISIBLE
+        tvErrorMessage.text = message
+    }
+
+    private fun setLoadingStatus(status: String) {
+        if (::tvLoadingStatus.isInitialized && status.isNotBlank()) {
+            tvLoadingStatus.text = status
+        }
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean =
@@ -696,7 +905,8 @@ class MainActivity : AppCompatActivity() {
         uploadMessage = null
         uploadMessageAboveL = null
 
-        cancelBlankTimeout()
+        cancelPageTimeout()
+        mainHandler.removeCallbacksAndMessages(null)
         probeJob?.cancel()
         uiScope.cancel()
         runCatching {
