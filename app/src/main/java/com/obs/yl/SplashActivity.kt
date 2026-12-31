@@ -7,6 +7,7 @@ import android.graphics.drawable.ColorDrawable
 import android.net.ConnectivityManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -23,15 +24,10 @@ import com.google.gson.Gson
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.util.concurrent.TimeUnit
 
 class SplashActivity : AppCompatActivity() {
 
@@ -128,31 +124,6 @@ class SplashActivity : AppCompatActivity() {
         }
     }
 
-    private val latencyClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(3, TimeUnit.SECONDS)
-            .build()
-    }
-
-    private fun measureLatencyMs(baseUrl: String): Long {
-        val probeUrl = baseUrl.trimEnd('/') + "/static/icons/icon_star.png"
-        return try {
-            // 先建立一个基础连接，后续正式加载可以复用同一主机连接；
-            // 请求本身很小，不会把整站资源在启动阶段全部下载一遍。
-            val request = Request.Builder()
-                .url(probeUrl)
-                .get()
-                .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/123.0 Mobile Safari/537.36")
-                .build()
-            val start = System.currentTimeMillis()
-            latencyClient.newCall(request).execute().use { }
-            System.currentTimeMillis() - start
-        } catch (e: Exception) {
-            -1L
-        }
-    }
-
     private fun getLatencyColor(latencyMs: Long): Int {
         return when {
             latencyMs == -2L -> Color.parseColor("#FF888888")
@@ -204,6 +175,7 @@ class SplashActivity : AppCompatActivity() {
         }
         val latencyTexts = Array(domains.size) { "检测中..." }
         val latencyValues = LongArray(domains.size) { -2L }
+        val probeResults = arrayOfNulls<RouteProbeResult>(domains.size)
         val selected = intArrayOf(recommended.coerceIn(0, domains.lastIndex))
 
         val inflater = LayoutInflater.from(this)
@@ -222,7 +194,13 @@ class SplashActivity : AppCompatActivity() {
 
                 view.findViewById<TextView>(R.id.tv_latency).apply {
                     text = latencyTexts[position]
-                    setTextColor(getLatencyColor(latencyValues[position]))
+                    setTextColor(
+                        if (probeResults[position] == null) {
+                            getLatencyColor(latencyValues[position])
+                        } else {
+                            probeColor(probeResults[position]!!)
+                        }
+                    )
                 }
                 return view
             }
@@ -241,7 +219,7 @@ class SplashActivity : AppCompatActivity() {
             if (domains.size == 1 && RemoteConfigRepository.isFallbackDomain(domains[0].url)) {
                 "当前只获取到备用线路，可直接尝试进入"
             } else {
-                "已为你推荐线路${recommended.coerceIn(0, domains.lastIndex) + 1}，你也可以手动切换"
+                "正在检测当前网络到各条线路的连通性"
             }
 
         val dialog = AlertDialog.Builder(this)
@@ -302,42 +280,96 @@ class SplashActivity : AppCompatActivity() {
 
         dialog.show()
 
-        // 并发探测所有线路延迟，完成后统一刷新
+        // 优先使用配置阶段已经得到的探测结果，避免启动时对同一批线路重复探测。
+        // 如果旧调用没有附带结果，则在这里补一次当前网络下的确认真实探测。
         uiScope.launch {
-            val results = domains.mapIndexed { index: Int, item: DomainItem ->
-                async<Pair<Int, Long>>(Dispatchers.IO) { index to measureLatencyMs(item.url) }
-            }.awaitAll()
-            val fastestResult = results.filter { it.second >= 0L }.minByOrNull { it.second }
-            val fastestIndex = fastestResult?.first
-            val fastestMs = fastestResult?.second ?: -1L
-            for ((index, ms) in results) {
-                latencyValues[index] = ms
-                latencyTexts[index] = if (ms >= 0L) "${ms}ms" else "超时"
-            }
-            val recommendedIndex = fastestIndex ?: recommended
-            recommended = recommendedIndex
-            selected[0] = recommendedIndex
-            if (domains.size == 1 && RemoteConfigRepository.isFallbackDomain(domains[0].url)) {
-                routeNames[0] = "备用线路"
+            val hint = dialogView.findViewById<TextView>(R.id.tv_route_hint)
+            val existingResults = result.launchPlan.probeResults
+            val results = if (domains.all { existingResults.containsKey(it.url) }) {
+                domains.map { existingResults.getValue(it.url) }
             } else {
-                routeNames.indices.forEach { index ->
-                    routeNames[index] = if (index == recommendedIndex) {
-                        "线路${index + 1}  ★  ${fastestMs.coerceAtLeast(0)}ms"
-                    } else {
-                        "线路${index + 1}"
-                    }
+                domains.map { item ->
+                    withContext(Dispatchers.IO) { RouteProbe.probe(item.url) }
                 }
             }
-            dialogView.findViewById<TextView>(R.id.tv_route_hint).text =
-                if (domains.size == 1 && RemoteConfigRepository.isFallbackDomain(domains[0].url)) {
-                    "当前只获取到备用线路，可直接尝试进入"
-                } else if (fastestIndex == null) {
-                    "线路检测暂时超时，已选中首位线路，也可以手动切换"
-                } else {
-                    "已为你推荐线路${recommendedIndex + 1}，你也可以手动切换"
-                }
-            adapter.notifyDataSetChanged()
+            recommended = applyProbeResults(
+                results = results,
+                probeResults = probeResults,
+                latencyValues = latencyValues,
+                latencyTexts = latencyTexts,
+                routeNames = routeNames,
+                selected = selected,
+                recommended = recommended,
+                domains = domains,
+                adapter = adapter,
+                hint = hint
+            )
+            Log.w(
+                "ROUTE_PROBE",
+                "picker network=${NetworkProfile.describe(applicationContext)} " +
+                    "results=${results.mapIndexed { index, item -> "${index + 1}:${item.toLogText()}" }}"
+            )
         }
+    }
+
+    private fun probeColor(result: RouteProbeResult): Int {
+        return when {
+            result.isSuccess && result.elapsedMs < 100L -> Color.parseColor("#FF2E7D32")
+            result.isSuccess && result.elapsedMs <= 500L -> Color.parseColor("#FF666666")
+            result.isSuccess -> Color.parseColor("#FFD32F2F")
+            else -> Color.parseColor("#FFB54444")
+        }
+    }
+
+    private fun applyProbeResults(
+        results: List<RouteProbeResult>,
+        probeResults: Array<RouteProbeResult?>,
+        latencyValues: LongArray,
+        latencyTexts: Array<String>,
+        routeNames: Array<String>,
+        selected: IntArray,
+        recommended: Int,
+        domains: List<DomainItem>,
+        adapter: ArrayAdapter<String>,
+        hint: TextView
+    ): Int {
+        results.forEachIndexed { index, probeResult ->
+            probeResults[index] = probeResult
+            latencyValues[index] = probeResult.elapsedMs
+            latencyTexts[index] = probeResult.displayText()
+        }
+
+        val fastestIndex = results
+            .mapIndexedNotNull { index, item ->
+                if (item.isSuccess) index to item.elapsedMs else null
+            }
+            .minByOrNull { it.second }
+            ?.first
+        val recommendedIndex = fastestIndex ?: recommended.coerceIn(0, domains.lastIndex)
+        selected[0] = recommendedIndex
+        if (domains.size == 1 && RemoteConfigRepository.isFallbackDomain(domains[0].url)) {
+            routeNames[0] = "备用线路"
+        } else {
+            routeNames.indices.forEach { index ->
+                routeNames[index] = if (fastestIndex != null && index == recommendedIndex) {
+                    "线路${index + 1}  ★"
+                } else {
+                    "线路${index + 1}"
+                }
+            }
+        }
+        hint.text = when {
+            domains.size == 1 && RemoteConfigRepository.isFallbackDomain(domains[0].url) ->
+                "当前只获取到备用线路，可直接尝试进入"
+
+            fastestIndex == null ->
+                "当前网络未探测到可用线路，可以手动切换后再试"
+
+            else ->
+                "已按当前网络测速推荐线路${recommendedIndex + 1}，你也可以手动切换"
+        }
+        adapter.notifyDataSetChanged()
+        return recommendedIndex
     }
 
     private fun applyRouteListHeight(listView: ListView, routeCount: Int) {

@@ -52,5 +52,6 @@ data class DnsTxtPayload(
 data class LaunchPlan(
     val domains: List<DomainItem> = emptyList(),
     val selectedIndex: Int = -1,
-    val selectedUrl: String = ""
+    val selectedUrl: String = "",
+    val probeResults: Map<String, RouteProbeResult> = emptyMap()
 )

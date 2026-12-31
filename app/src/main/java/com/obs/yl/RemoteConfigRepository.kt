@@ -32,15 +32,6 @@ class RemoteConfigRepository(
         .retryOnConnectionFailure(false)
         .build()
 
-    private val probeClient: OkHttpClient = client.newBuilder()
-        .connectTimeout(1, TimeUnit.SECONDS)
-        .readTimeout(2, TimeUnit.SECONDS)
-        .writeTimeout(2, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .retryOnConnectionFailure(false)
-        .build()
-
     companion object {
         private const val TAG = "DNS_FLOW"
 
@@ -281,7 +272,8 @@ class RemoteConfigRepository(
                     launchPlan = LaunchPlan(
                         domains = selectedDomains,
                         selectedIndex = finalSelectedIndex.coerceAtLeast(0),
-                        selectedUrl = finalSelectedUrl
+                        selectedUrl = finalSelectedUrl,
+                        probeResults = primaryPlan.probeResults
                     )
                 )
             }
@@ -369,7 +361,7 @@ class RemoteConfigRepository(
         }
 
     suspend fun probeLandingUrl(url: String): Boolean = withContext(Dispatchers.IO) {
-        checkLandingUrl(url)
+        RouteProbe.probe(url).isSuccess
     }
 
     /**
@@ -382,8 +374,9 @@ class RemoteConfigRepository(
         onStatus: (String) -> Unit = {}
     ): Boolean = withContext(Dispatchers.IO) {
         onStatus("正在校验所选线路")
-        val landingAvailable = checkLandingUrl(url)
-        if (!landingAvailable) return@withContext false
+        val landingResult = RouteProbe.probe(url)
+        log("warmLandingUrl: url=$url ${landingResult.toLogText()}")
+        if (!landingResult.isSuccess) return@withContext false
 
         onStatus("正在预热页面资源")
         val warmUrl = url.trimEnd('/') + "/static/icons/icon_star.png"
@@ -394,14 +387,24 @@ class RemoteConfigRepository(
                 .header("User-Agent", USER_AGENT)
                 .header("Cache-Control", "no-cache")
                 .build()
-            probeClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    response.body?.bytes()
-                    true
-                } else {
-                    false
+            App.httpClient.newBuilder()
+                .connectTimeout(3, TimeUnit.SECONDS)
+                .readTimeout(3, TimeUnit.SECONDS)
+                .callTimeout(3, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .retryOnConnectionFailure(false)
+                .build()
+                .newCall(request)
+                .execute()
+                .use { response ->
+                    if (response.isSuccessful) {
+                        response.body?.bytes()
+                        true
+                    } else {
+                        false
+                    }
                 }
-            }
         }.getOrDefault(false)
         log("warmLandingUrl: url=$url warmed=$warmed")
         true
@@ -708,13 +711,13 @@ class RemoteConfigRepository(
 
         val probeResults = ordered.map { item ->
             async {
-                val result = checkLandingUrl(item.url)
-                log("probe url=${item.url} result=$result")  // ✅ 新增探测日志
+                val result = RouteProbe.probe(item.url)
+                log("probe url=${item.url} ${result.toLogText()}")
                 item.url to result
             }
         }.awaitAll().toMap()
 
-        val selectedIndex = ordered.indexOfFirst { probeResults[it.url] == true }
+        val selectedIndex = ordered.indexOfFirst { probeResults[it.url]?.isSuccess == true }
         if (selectedIndex < 0) {
             log("buildLaunchPlan: 所有域名探测失败 domains=${ordered.map { it.url }}")
             if (!allowUnavailableSelection) return@coroutineScope null
@@ -724,64 +727,23 @@ class RemoteConfigRepository(
             return@coroutineScope LaunchPlan(
                 domains = ordered,
                 selectedIndex = 0,
-                selectedUrl = ordered[0].url
+                selectedUrl = ordered[0].url,
+                probeResults = probeResults
             )
         }
 
         LaunchPlan(
             domains = ordered,
             selectedIndex = selectedIndex,
-            selectedUrl = ordered[selectedIndex].url
+            selectedUrl = ordered[selectedIndex].url,
+            probeResults = probeResults
         )
     }
 
     private fun checkLandingUrl(url: String): Boolean {
-        return runCatching {
-            val request = Request.Builder()
-                .url(url)
-                .get()
-                .header("User-Agent", USER_AGENT)
-                .header("Cache-Control", "no-cache")
-                .build()
-
-            probeClient.newCall(request).execute().use { response ->
-                val code = response.code
-                if (code != 200) {
-                    log("checkLandingUrl: url=$url code=$code")
-                    return false
-                }
-
-                val body = response.body?.string().orEmpty()
-                if (body.isBlank()) {
-                    log("checkLandingUrl: url=$url body为空")
-                    return false
-                }
-
-                val text = body.lowercase()
-
-                val hitErrorKeyword =
-                    text.contains("404 not found") ||
-                            text.contains(">404<") ||
-                            text.contains("not found") ||
-                            text.contains("403 forbidden") ||
-                            text.contains("forbidden") ||
-                            text.contains("502 bad gateway") ||
-                            text.contains("503 service unavailable") ||
-                            text.contains("系统维护") ||
-                            text.contains("页面不存在") ||
-                            text.contains("访问被拒绝") ||
-                            text.contains("网站暂时无法访问")
-
-                if (hitErrorKeyword) {
-                    log("checkLandingUrl: url=$url 命中错误关键词")
-                    return false
-                }
-
-                val passed = body.length > 200
-                if (!passed) log("checkLandingUrl: url=$url body长度不足 length=${body.length}")
-                passed
-            }
-        }.getOrDefault(false)
+        val result = RouteProbe.probe(url)
+        log("checkLandingUrl: url=$url ${result.toLogText()}")
+        return result.isSuccess
     }
 
     private fun normalizeDomains(domains: List<DomainItem>): List<DomainItem> {
