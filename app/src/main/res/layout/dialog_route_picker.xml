@@ -29,6 +29,15 @@
         android:textColor="#FF666666"
         android:textSize="13sp" />
 
+    <TextView
+        android:id="@+id/tv_network_state"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:text="当前网络检测中"
+        android:textColor="#FF666666"
+        android:textSize="13sp" />
+
     <ListView
         android:id="@+id/lv_routes"
         android:layout_width="match_parent"

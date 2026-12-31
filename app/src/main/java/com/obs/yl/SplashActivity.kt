@@ -207,6 +207,8 @@ class SplashActivity : AppCompatActivity() {
         }
 
         val dialogView = inflater.inflate(R.layout.dialog_route_picker, null, false)
+        dialogView.findViewById<TextView>(R.id.tv_network_state).text =
+            "当前网络：${NetworkProfile.describe(applicationContext)}"
         val listView = dialogView.findViewById<ListView>(R.id.lv_routes).apply {
             this.adapter = adapter
             setOnItemClickListener { _, _, position, _ ->
